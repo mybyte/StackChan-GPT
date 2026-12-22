@@ -6,6 +6,7 @@
 #include "app_setup.h"
 #include "workers/feature_toggle.h"
 #include <hal/hal.h>
+#include <hal/hal_toggles.h>
 #include <mooncake.h>
 #include <mooncake_log.h>
 #include <assets/assets.h>
@@ -208,6 +209,6 @@ void AppSetup::onClose()
     view::destroy_status_bar();
 
     if (_need_warm_reset) {
-        GetHAL().requestWarmReboot(6);
+        GetHAL().requestWarmReboot(hal_toggles::warm_boot_index(hal_toggles::App::Setup));
     }
 }

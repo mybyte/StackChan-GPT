@@ -1,6 +1,6 @@
 # StackChan-GPT Firmware (`Agent.ai` + OpenAI API)
 
-Modified M5Stack **StackChan** firmware (`ESP32-S3` / `M5Stack CoreS3`) that replaces the original cloud-bound AI backend with a **direct, on-device OpenAI API integration** (`Whisper STT` + `Chat Completions with Function/Tool Calling` + low-latency OpenAI PCM voice streaming + `OpenAI Vision`), while preserving compatibility with the **StackChan World** iOS app, Feetech SCS **servo motors**, and **12 RGB neon LEDs**.
+Modified M5Stack **StackChan** firmware (`ESP32-S3` / `M5Stack CoreS3`) that replaces the original cloud-bound AI backend with a **direct, on-device OpenAI API integration** (`Whisper STT` + `Chat Completions with Function/Tool Calling` + low-latency OpenAI PCM voice streaming + `OpenAI Vision`), with support for **StackChan World** Bluetooth provisioning, Feetech SCS **servo motors**, and **12 RGB neon LEDs**.
 
 ---
 
@@ -27,8 +27,9 @@ Modified M5Stack **StackChan** firmware (`ESP32-S3` / `M5Stack CoreS3`) that rep
      - `self.robot.set_emotion`: Change facial emotion on screen.
      - `self.camera.take_photo`: Captures a JPEG photo from the CoreS3 GC0308 camera and analyzes it with OpenAI Vision (`gpt-4o-mini` / `gpt-4o`).
      - `self.robot.create_reminder` / `get_reminders` / `stop_reminder`, `self.audio_speaker.set_volume`, `self.screen.set_brightness`.
-4. **StackChan World iOS App Compatibility**:
-   - Keeps the NimBLE GATT services (`e2e5e5ff-1234-5678-1234-56789abcdef0` for Wi-Fi provisioning and `e2e5e5e0-1234-5678-1234-56789abcdef0` for Motion/Avatar/RGB control) and LAN WebSocket Avatar protocol intact.
+4. **Launcher and network services**
+   - The source build includes Agent.ai and SETUP. **SETUP → Apps → App visibility** controls the Agent.ai icon independently of automatic startup. SETUP is always available.
+   - Agent.ai keeps the animated face, camera and [voice-controlled music dance](#beat-synced-music-dance-v189). The separate Bluetooth choreography app and ESP-NOW remote have been removed.
 
 ---
 

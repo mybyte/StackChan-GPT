@@ -4,6 +4,11 @@ project(stackchan_firmware_tests LANGUAGES C CXX)
 
 enable_testing()
 
+add_executable(app_visibility_test app_visibility_test.cpp)
+target_include_directories(app_visibility_test PRIVATE ../main)
+target_compile_features(app_visibility_test PRIVATE cxx_std_17)
+add_test(NAME app_visibility_test COMMAND $<TARGET_FILE:app_visibility_test>)
+
 add_executable(motion_math_test
     motion_math_test.cpp
     ../main/stackchan/motion/motion_math.cpp

@@ -82,11 +82,7 @@ void AppLauncher::create_launcher_view()
     int restore_app_id   = -1;
     const int warm_index = GetHAL().getWarmRebootTarget();
     if (warm_index >= 0) {
-        // Existing callers store an index in the unfiltered app list.
-        if (!app_props.empty()) {
-            const auto index = uitk::clamp(warm_index, 0, static_cast<int>(app_props.size()) - 1);
-            restore_app_id   = app_props[index].appID;
-        }
+        restore_app_id = hal_toggles::warm_boot_app_id(warm_index);
         GetHAL().clearWarmRebootRequest();
     }
     std::vector<mooncake::AppProps_t> filtered_props;

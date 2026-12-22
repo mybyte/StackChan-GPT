@@ -6,6 +6,7 @@
 #include "hal.h"
 #include "idle_camera_tracker.h"
 #include "hal_openai.h"
+#include "hal_toggles.h"
 #include <memory>
 #include <mooncake_log.h>
 #include <nvs_flash.h>
@@ -170,7 +171,9 @@ static void _stackchan_update_task(void* param)
         if (!is_setup_done) {
             // Setup when xiaozhi ready
             GetHAL().startSntp();
-            view::create_home_indicator([]() { GetHAL().requestWarmReboot(0); }, 0x81DBBD, 0x134233);
+            view::create_home_indicator(
+                []() { GetHAL().requestWarmReboot(hal_toggles::warm_boot_index(hal_toggles::App::AiAgent)); },
+                0x81DBBD, 0x134233);
             view::create_status_bar(0x81DBBD, 0x134233);
             is_setup_done = true;
         }
