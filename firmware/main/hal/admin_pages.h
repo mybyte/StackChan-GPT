@@ -48,7 +48,14 @@ inline constexpr char kAdminHead[] = R"html(
   .btn-primary { background:var(--accent); color:#052e16; }
   .btn-secondary { background:#2563eb; color:#fff; }
   button:disabled { opacity:.6; cursor:wait; }
-  #logout { float:right; margin:0; width:auto; background:none; padding:4px; color:#6ee7b7; }
+  #logout, #refreshNvs { float:right; margin:0; width:auto; background:none; padding:4px; color:#6ee7b7; }
+  #nvsStatus { clear:both; text-align:left; }
+  #nvsMeter { width:100%; height:20px; margin:4px 0; }
+  #nvsGroups { width:100%; border-collapse:collapse; font-size:14px; font-variant-numeric:tabular-nums; }
+  #nvsGroups th, #nvsGroups td { padding:7px 0; border-bottom:1px solid var(--border); text-align:right; }
+  #nvsGroups th { font-weight:500; color:#cbd5e1; }
+  #nvsGroups th:first-child { text-align:left; }
+  #nvsNote { margin:12px 0 0; }
   .badge { display:inline-block; padding:4px 10px; border-radius:999px; font-size:12px; font-weight:600; background:#064e3b; color:#6ee7b7; margin-bottom:10px; }
   [role=status] { margin-top:12px; font-size:14px; text-align:center; overflow-wrap:anywhere; }
   @media(max-width:420px) { .row { grid-template-columns:1fr; gap:0; } }
@@ -210,6 +217,24 @@ inline constexpr auto kWebPortalHtml = admin_page(kAdminHead, R"html(
     <div id="status" role="status"></div>
     <p><a href="/web-search">Latest web search and source links</a></p>
   </div>
+  <section class="card" aria-labelledby="nvsTitle">
+    <button id="refreshNvs" type="button" aria-label="Refresh storage usage">Refresh</button>
+    <h2 id="nvsTitle">Settings storage (NVS)</h2>
+    <div id="nvsStatus" role="status">Loading storage usage...</div>
+    <div id="nvsDetails" hidden>
+      <meter id="nvsMeter" aria-label="Usable NVS capacity in use" min="0" max="100" low="80" high="95" optimum="0"></meter>
+      <table id="nvsGroups" aria-label="NVS usage by category">
+        <thead><tr><th scope="col">Category</th><th scope="col">Entries</th><th scope="col">Bytes</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Admin &amp; TLS</th><td id="adminEntries"></td><td id="adminBytes"></td></tr>
+          <tr><th scope="row">OpenAI</th><td id="openaiEntries"></td><td id="openaiBytes"></td></tr>
+          <tr><th scope="row">Saved Wi-Fi</th><td id="wifiEntries"></td><td id="wifiBytes"></td></tr>
+          <tr><th scope="row">System &amp; other</th><td id="otherEntries"></td><td id="otherBytes"></td></tr>
+        </tbody>
+      </table>
+      <p class="sub" id="nvsNote"></p>
+    </div>
+  </section>
   <div class="card">
     <h2>Change admin password</h2>
     <form id="passwordForm" method="post">
@@ -223,6 +248,41 @@ inline constexpr auto kWebPortalHtml = admin_page(kAdminHead, R"html(
 </div>
 <script>
 const fields = ['wakeWord', 'baseUrl', 'chatModel', 'ttsVoice', 'sttModel', 'ttsModel', 'systemPrompt'];
+let nvsRequest = 0;
+async function refreshNvs() {
+  const current = ++nvsRequest;
+  const button = byId('refreshNvs');
+  const status = byId('nvsStatus');
+  button.disabled = true;
+  status.textContent = 'Loading storage usage...';
+  try {
+    const {sizeBytes, usedEntries, availableEntries, groups} = await request('/api/nvs');
+    if (current !== nvsRequest) return;
+    const capacity = usedEntries + availableEntries;
+    if (!capacity) throw Error('Storage usage is unavailable.');
+    const percent = 100 * usedEntries / capacity;
+    byId('nvsMeter').value = percent;
+    status.textContent = `${usedEntries} of ${capacity} entries used (${+percent.toFixed(1)}%) · ${availableEntries} available`;
+    byId('nvsGroups').hidden = !groups;
+    if (groups) {
+      for (const id of ['admin', 'openai', 'wifi', 'other']) {
+        byId(id + 'Entries').textContent = groups[id];
+        byId(id + 'Bytes').textContent = groups[id] * 32;
+      }
+    }
+    byId('nvsNote').textContent = `${sizeBytes / 1024} KiB partition. Usable capacity excludes the system reserve. ` +
+      'Each entry occupies 32 bytes including metadata. Larger settings use multiple entries.' +
+      (groups ? '' : ' Category breakdown unavailable.');
+    byId('nvsDetails').hidden = false;
+  } catch (error) {
+    if (current !== nvsRequest) return;
+    byId('nvsDetails').hidden = true;
+    status.textContent = error.message;
+  } finally {
+    if (current === nvsRequest) button.disabled = false;
+  }
+}
+byId('refreshNvs').addEventListener('click', refreshNvs);
 async function loadCfg() {
   const config = await request('/api/config');
   byId('keyBadge').textContent = config.hasKey ? 'API key configured' : 'No API key configured';
@@ -258,6 +318,7 @@ byId('cfgForm').addEventListener('submit', event => {
     }
     const result = await request('/api/config', payload);
     byId('apiKey').value = '';
+    refreshNvs();
     await loadCfg();
     return result.message || 'Configuration saved.';
   });
@@ -271,6 +332,7 @@ byId('passwordForm').addEventListener('submit', event => {
   run('changePassword', 'passwordStatus', async () => {
     await request('/api/password', {currentPassword:byId('currentPassword').value, password:validatedPassword()});
     byId('passwordForm').reset();
+    refreshNvs();
     return 'Admin password changed.';
   });
 });
@@ -279,7 +341,7 @@ byId('logout').addEventListener('click', () => run('logout', 'logoutStatus', asy
   location.replace('/');
   return 'Signed out.';
 }));
-loadCfg().catch(error => { byId('keyBadge').textContent = error.message; });
+loadCfg().catch(error => { byId('keyBadge').textContent = error.message; }).finally(refreshNvs);
 </script>
 </body>
 </html>

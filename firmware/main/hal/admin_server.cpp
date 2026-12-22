@@ -6,6 +6,7 @@
 
 #include <esp_https_server.h>
 #include <esp_log.h>
+#include <esp_partition.h>
 #include <esp_random.h>
 #include <esp_timer.h>
 #include <lwip/sockets.h>
@@ -107,6 +108,47 @@ esp_err_t reply(httpd_req_t* req, const char* status, const char* body)
 esp_err_t unavailable(httpd_req_t* req)
 {
     return reply(req, "503 Service Unavailable", R"({"ok":false,"message":"Admin storage or security service unavailable."})");
+}
+
+bool count_namespace(const char* name, size_t& entries)
+{
+    nvs_handle_t handle;
+    const auto opened = nvs_open(name, NVS_READONLY, &handle);
+    if (opened == ESP_ERR_NVS_NOT_FOUND) {
+        entries = 0;
+        return true;
+    }
+    if (opened != ESP_OK) return false;
+    const auto result = nvs_get_used_entry_count(handle, &entries);
+    nvs_close(handle);
+    if (result != ESP_OK) return false;
+    ++entries;  // The namespace itself takes one additional entry.
+    return true;
+}
+
+esp_err_t storage_usage(httpd_req_t* req)
+{
+    const auto* partition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_NVS,
+                                                     NVS_DEFAULT_PART_NAME);
+    nvs_stats_t stats{};
+    if (!partition || nvs_get_stats(NVS_DEFAULT_PART_NAME, &stats) != ESP_OK) {
+        return reply(req, "503 Service Unavailable", R"({"ok":false,"message":"Storage usage is unavailable."})");
+    }
+
+    // Namespace counts are separate reads. Keep the totals if a concurrent write
+    // makes the breakdown inconsistent or a namespace cannot be inspected.
+    size_t admin, openai, wifi;
+    char groups[96] = "null";
+    if (count_namespace(kNvs, admin) && count_namespace("openai", openai) && count_namespace("wifi", wifi) &&
+        admin + openai + wifi <= stats.used_entries) {
+        std::snprintf(groups, sizeof(groups), R"({"admin":%zu,"openai":%zu,"wifi":%zu,"other":%zu})",
+                      admin, openai, wifi, stats.used_entries - admin - openai - wifi);
+    }
+    // free_entries includes the page NVS reserves for garbage collection.
+    char body[224];
+    std::snprintf(body, sizeof(body), R"({"sizeBytes":%zu,"usedEntries":%zu,"availableEntries":%zu,"groups":%s})",
+                  static_cast<size_t>(partition->size), stats.used_entries, stats.available_entries, groups);
+    return reply(req, "200 OK", body);
 }
 
 esp_err_t sign_in(httpd_req_t* req)
@@ -231,6 +273,7 @@ esp_err_t dispatch(httpd_req_t* req)
     if (!signed_in && !(post && (path == "/api/login" || path == "/api/setup"))) {
         return reply(req, "401 Unauthorized", R"({"ok":false,"message":"Sign in to continue."})");
     }
+    if (req->method == HTTP_GET && path == "/api/nvs") return storage_usage(req);
     Payload payload;
     if (post) {
         // Require a non-simple request. No CORS preflight is granted to other origins.

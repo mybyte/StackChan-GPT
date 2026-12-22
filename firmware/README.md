@@ -53,6 +53,8 @@ Port 80 only returns an [HTTP 308 redirect](https://developer.mozilla.org/en-US/
 5. Sign in on later visits. Paste the API key, choose your models and voice, and select **Save OpenAI Configuration**. The hardware test and most recent search result also require sign-in.
 6. Use **Change admin password** with the current password, or **Sign out** to end access. Only one session is active. It expires after 30 minutes and is replaced on login or password change. Five failed attempts pause authentication for one minute.
 
+**Settings storage (NVS)** shows how many entries are used and how many remain available after the system reserve. Each entry occupies 32 bytes including metadata. A single setting can span multiple entries. **Admin & TLS** includes the certificate, private key and password verifier. OpenAI settings, saved Wi-Fi networks and all remaining data are shown separately. Select **Refresh** to update the counts without changing unsaved form fields. The authenticated `GET /api/nvs` endpoint returns only the partition size and aggregate counts.
+
 API clients must use the verified HTTPS connection and keep the secure session cookie from `POST /api/login` (JSON field `password`). Every POST requires `Content-Type: application/json` and `X-StackChan: 1`. Send an empty JSON object for `/api/logout` or `/api/test_hardware`.
 
 ### Private CAs for custom OpenAI endpoints
