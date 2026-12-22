@@ -1196,10 +1196,26 @@ index 4b034b4..1028e73 100644
  
      virtual void SetOutputVolume(int volume) override;
 diff --git a/main/ota.cc b/main/ota.cc
-index 124d333..5d0c002 100644
+index 124d333..489e704 100644
 --- a/main/ota.cc
 +++ b/main/ota.cc
-@@ -132,19 +132,12 @@ NetworkResult<> Ota::CheckVersion() {
+@@ -54,12 +54,9 @@ Ota::~Ota() {
+ }
+ 
+ std::string Ota::GetCheckVersionUrl() {
+-    Settings settings("wifi", false);
+-    std::string url = settings.GetString("ota_url");
+-    if (url.empty()) {
+-        url = CONFIG_OTA_URL;
+-    }
+-    return url;
++    // StackChan-GPT never uses the Xiaozhi update or activation service,
++    // including endpoints saved in NVS by earlier firmware.
++    return {};
+ }
+ 
+ std::unique_ptr<Http> Ota::SetupHttp() {
+@@ -132,19 +129,12 @@ NetworkResult<> Ota::CheckVersion() {
          return std::unexpected(NetworkError::ProtocolError());
      }
  
@@ -1222,6 +1238,16 @@ index 124d333..5d0c002 100644
          cJSON* challenge = cJSON_GetObjectItem(activation, "challenge");
          if (cJSON_IsString(challenge)) {
              activation_challenge_ = challenge->valuestring;
+@@ -508,6 +498,9 @@ esp_err_t Ota::Activate() {
+     }
+ 
+     std::string url = GetCheckVersionUrl();
++    if (url.empty()) {
++        return ESP_ERR_NOT_SUPPORTED;
++    }
+     if (url.back() != '/') {
+         url += "/activate";
+     } else {
 diff --git a/main/ota.h b/main/ota.h
 index eda3fd7..ce17ee5 100644
 --- a/main/ota.h

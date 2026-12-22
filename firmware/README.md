@@ -9,7 +9,7 @@ Modified M5Stack **StackChan** firmware (`ESP32-S3` / `M5Stack CoreS3`) that rep
 1. **`Agent.ai` Launcher App**:
    - The main launcher app and settings menu are updated to **`Agent.ai`**.
    - Opening **`Agent.ai`** launches the OpenAI voice assistant directly on the device (`OpenaiProtocol`).
-   - **No original AI server login/activation**: Bypasses `api.tenclass.net` / M5Stack cloud AI binding completely.
+   - **No Xiaozhi activation or update checks**. The source build skips the startup check, omits the update button and ignores old OTA server addresses stored in NVS. Use [Build & Flash Instructions](#build--flash-instructions) to update the firmware. Local boot validation and rollback remain enabled.
 2. **Full OpenAI Voice & Response Pipeline**:
    - **Wake Word & Tap-to-Talk**: Say `"Hi StackChan"` (ESP-SR WakeNet9) or tap StackChan's face to start talking.
    - **Speech-to-Text (`POST /v1/audio/transcriptions`)**: Captures 16 kHz, 16-bit mono PCM from the 4-mic array (`ES7210`) with hardware AFE beamforming, echo cancellation, and VAD, and sends WAV audio to OpenAI (`whisper-1` / `gpt-4o-mini-transcribe`).

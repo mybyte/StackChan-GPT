@@ -218,9 +218,6 @@ public:
     bool updateAccountInfo(std::function<void(std::string_view)> onLog);
     bool unbindAccount(std::function<void(std::string_view)> onLog);
 
-    /* ----------------------------------- OTA ---------------------------------- */
-    bool updateFirmware(std::function<void(std::string_view)> onLog);
-
     /* ---------------------------------- Audio --------------------------------- */
     void setSpeakerVolume(uint8_t volume, bool permanent = false);
     uint8_t getSpeakerVolume();
