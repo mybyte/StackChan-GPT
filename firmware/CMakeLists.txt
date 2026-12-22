@@ -24,5 +24,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/sdkconfig.defaults.local")
     message(STATUS "StackChan: detected sdkconfig.defaults.local, applying overlay")
 endif()
 
+# Older checkouts may still have the retired remote's component in components/.
+list(APPEND EXCLUDE_COMPONENTS esp-now)
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(stack-chan)
