@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "network_diagnostics.h"
-#include "../secret_logic/secret_logic.h"
 #include <hal/hal.h>
 #include <hal/hal_openai.h>
+#include <hal/openai_https.h>
 #include <board.h>
 #include <settings.h>
 #include <system_info.h>
@@ -10,7 +10,6 @@
 #include <ssid_manager.h>
 #include <wifi_manager.h>
 #include <esp_http_client.h>
-#include <esp_crt_bundle.h>
 #include <esp_timer.h>
 #include <esp_netif.h>
 #include <esp_wifi.h>
@@ -61,13 +60,6 @@ void logResult(const char* service, const ServiceResult& result)
     // request/response bodies or device/account identifiers.
     ESP_LOGI("NetworkTest", "%s result=%s http=%d elapsed_ms=%d", service, status, result.http_status,
              result.elapsed_ms);
-}
-
-std::string httpUrl(std::string url)
-{
-    if (url.compare(0, 5, "ws://") == 0) url.replace(0, 5, "http://");
-    if (url.compare(0, 6, "wss://") == 0) url.replace(0, 6, "https://");
-    return url;
 }
 
 ServiceResult transportFailure(esp_http_client_handle_t client, esp_err_t error)
@@ -126,14 +118,12 @@ ServiceResult checkResponse(int status, const std::string& body, bool xiaozhi)
 ServiceResult probe(const std::string& url, const Headers& headers, const std::string& body, bool xiaozhi,
                     const std::atomic_bool& cancelled)
 {
-    if (url.compare(0, 7, "http://") != 0 && url.compare(0, 8, "https://") != 0) {
-        return {Status::Failed, "The configured server URL is invalid."};
-    }
     esp_http_client_config_t config{};
-    config.url                   = url.c_str();
-    config.method                = xiaozhi ? HTTP_METHOD_POST : HTTP_METHOD_GET;
-    config.timeout_ms            = RequestTimeoutMs;
-    config.disable_auto_redirect = true;
+    if (!hal_openai::configure_https(config, url)) {
+        return {Status::Failed, "Configure a valid HTTPS server URL."};
+    }
+    config.method     = xiaozhi ? HTTP_METHOD_POST : HTTP_METHOD_GET;
+    config.timeout_ms = RequestTimeoutMs;
     auto* client = esp_http_client_init(&config);
     if (!client) return {Status::Failed, "Not enough memory to start the network test."};
     const auto started = esp_timer_get_time();

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hal.h"
+#include "tls_endpoint.h"
 #include "utils/secret_logic/secret_logic.h"
 #include <settings.h>
 #include <mooncake_log.h>
@@ -35,6 +36,10 @@ static std::string get_unbind_user_account_info_url()
 static bool request_authorized_get(std::string_view token, std::string_view url, std::string &response,
                                    std::function<void(std::string_view)> onLog)
 {
+    if (!tls_endpoint::valid_base_url(url)) {
+        onLog("Configure an HTTPS account server");
+        return false;
+    }
     auto &board  = Board::GetInstance();
     auto network = board.GetNetwork();
     auto http    = network->CreateHttp(0);
@@ -190,6 +195,11 @@ bool Hal::updateAccountInfo(std::function<void(std::string_view)> onLog)
 
 bool Hal::unbindAccount(std::function<void(std::string_view)> onLog)
 {
+    const auto url = get_unbind_user_account_info_url();
+    if (!tls_endpoint::valid_base_url(url)) {
+        onLog("Configure an HTTPS account server");
+        return false;
+    }
     std::string token = secret_logic::generate_auth_token();
 
     auto &board  = Board::GetInstance();
@@ -207,7 +217,7 @@ bool Hal::unbindAccount(std::function<void(std::string_view)> onLog)
     mclog::tagInfo(_tag, "requesting to unbind account...");
     onLog("Unbinding account...");
 
-    if (!http->Open("POST", get_unbind_user_account_info_url())) {
+    if (!http->Open("POST", url)) {
         mclog::tagError(_tag, "failed to open http request");
         onLog("Failed to connect to server");
         return false;

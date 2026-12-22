@@ -5,6 +5,8 @@
  */
 #include "openai_protocol.h"
 #include "hal_openai.h"
+#include "openai_https.h"
+#include "tls_endpoint.h"
 #include "openai_web_search.h"
 #include "openai_config.h"
 #include "robot_dance.h"
@@ -20,7 +22,6 @@
 #include <stackchan/stackchan.h>
 #include <mooncake_log.h>
 
-#include <esp_crt_bundle.h>
 #include <esp_heap_caps.h>
 #include <esp_http_client.h>
 #include <esp_log.h>
@@ -220,22 +221,27 @@ std::string build_system_prompt(const OpenaiConfig_t& cfg, bool live_voice)
     return prompt;
 }
 
-std::string live_ws_url(const OpenaiConfig_t& cfg, bool force_realtime = false)
+std::string live_ws_url(const std::string& base, const std::string& model, bool force_realtime)
 {
-    std::string base = cfg.baseUrl.empty() ? std::string("https://api.openai.com/v1") : cfg.baseUrl;
-    if (base.rfind("https://", 0) == 0) {
-        base = "wss://" + base.substr(8);
-    } else if (base.rfind("http://", 0) == 0) {
-        base = "ws://" + base.substr(7);
-    }
-
-    std::string lower = cfg.chatModel;
+    std::string lower = model;
     std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
     if (!force_realtime && lower.rfind("gpt-live", 0) == 0) {
         return base + "/live/sessions";
     }
-    std::string rt_model = (lower.rfind("gpt-live", 0) == 0) ? std::string("gpt-realtime-2.1") : cfg.chatModel;
-    return base + "/realtime?model=" + rt_model;
+    if (lower.rfind("gpt-live", 0) == 0) return base + "/realtime?model=gpt-realtime-2.1";
+    // Keep custom model names out of the URI authority and handshake headers.
+    constexpr char hex[] = "0123456789ABCDEF";
+    std::string url = base + "/realtime?model=";
+    for (unsigned char c : model) {
+        if (std::isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~') {
+            url += c;
+        } else {
+            url += '%';
+            url += hex[c >> 4];
+            url += hex[c & 15];
+        }
+    }
+    return url;
 }
 
 const char* realtime_voice(const std::string& voice)
@@ -570,22 +576,29 @@ void apply_standby_gain(std::vector<int16_t>& pcm)
     }
 }
 
+esp_http_client_handle_t create_https_post(const std::string& url, std::string& out_error,
+                                           int timeout_ms, int rx_size = 4096, int tx_size = 2048)
+{
+    esp_http_client_config_t config = {};
+    if (!hal_openai::configure_https(config, url)) {
+        out_error = "OpenAI requires a valid HTTPS base URL";
+        return nullptr;
+    }
+    config.method         = HTTP_METHOD_POST;
+    config.timeout_ms     = timeout_ms;
+    config.buffer_size    = rx_size;
+    config.buffer_size_tx = tx_size;
+    auto* client = esp_http_client_init(&config);
+    if (!client) out_error = "Failed to initialize HTTPS client";
+    return client;
+}
+
 bool perform_http_json_post(const std::string& url, const std::string& api_key, const std::string& json_body,
                             std::string& response_body, int& http_status, std::string& out_error,
                             int timeout_ms = kHttpTimeoutMs)
 {
-    esp_http_client_config_t config = {};
-    config.url                      = url.c_str();
-    config.method                   = HTTP_METHOD_POST;
-    config.timeout_ms               = timeout_ms;
-    config.buffer_size              = 4096;
-    config.buffer_size_tx           = 2048;
-
-    esp_http_client_handle_t client = esp_http_client_init(&config);
-    if (!client) {
-        out_error = "Failed to initialize HTTP client";
-        return false;
-    }
+    auto* client = create_https_post(url, out_error, timeout_ms);
+    if (!client) return false;
 
     std::string auth_header = "Bearer " + api_key;
     esp_http_client_set_header(client, "Authorization", auth_header.c_str());
@@ -752,9 +765,9 @@ bool OpenaiProtocol::Start()
         });
     } else {
         auto cfg = hal_openai::get_config();
-        ESP_LOGI(TAG, "OpenAI ready: model=%s (%s), voice=%s, wake word=%s, base=%s", cfg.chatModel.c_str(),
-                 is_live_model(cfg.chatModel) ? "Live WebSocket" : "HTTP pipeline", cfg.ttsVoice.c_str(),
-                 cfg.wakeWord.c_str(), cfg.baseUrl.c_str());
+        ESP_LOGI(TAG, "OpenAI ready: model=%s (%s), voice=%s, wake word=%s", cfg.chatModel.c_str(),
+                 is_live_model(cfg.chatModel) ? "Live WebSocket" : "HTTPS pipeline", cfg.ttsVoice.c_str(),
+                 cfg.wakeWord.c_str());
     }
 
     return true;
@@ -1292,11 +1305,17 @@ bool OpenaiProtocol::IsLiveModelConfigured() const
 
 bool OpenaiProtocol::EnsureLiveWebSocketConnected(std::string& out_error)
 {
-    if (live_ws_ && live_ws_->IsConnected() && live_session_ready_.load()) {
+    const auto cfg = hal_openai::get_config();
+    const auto base = tls_endpoint::websocket_base_url(cfg.baseUrl);
+    if (base.empty()) {
+        CloseLiveWebSocket();
+        out_error = "OpenAI requires a valid HTTPS base URL";
+        return false;
+    }
+    if (live_ws_ && live_ws_->IsConnected() && live_session_ready_.load() && live_ws_base_ == base) {
         return true;
     }
 
-    auto cfg      = hal_openai::get_config();
     auto* network = Board::GetInstance().GetNetwork();
     if (network == nullptr) {
         out_error = "Network not available";
@@ -1330,8 +1349,9 @@ bool OpenaiProtocol::EnsureLiveWebSocketConnected(std::string& out_error)
         });
         live_ws_->OnError([](const NetworkError&) { ESP_LOGW(TAG, "Live WebSocket error"); });
 
-        const std::string url = live_ws_url(cfg, force_realtime);
-        const bool is_rt      = url.find("/realtime") != std::string::npos;
+        // esp-ml307 routes wss:// through EspSsl and the same IDF CA bundle as HTTPS.
+        const std::string url = live_ws_url(base, cfg.chatModel, force_realtime);
+        const bool is_rt      = url.find("/realtime?", base.size()) == base.size();
         live_is_realtime_api_   = is_rt;
         live_session_ready_     = false;
         live_delegation_active_ = false;
@@ -1341,12 +1361,13 @@ bool OpenaiProtocol::EnsureLiveWebSocketConnected(std::string& out_error)
         }
         xEventGroupClearBits(worker_events_, kEventLiveStarted | kEventLiveResponseDone);
 
-        ESP_LOGI(TAG, "Connecting GPT-Live WebSocket (%s): %s", is_rt ? "realtime" : "live", url.c_str());
+        ESP_LOGI(TAG, "Connecting GPT-Live WebSocket (%s)", is_rt ? "realtime" : "live");
         if (auto connected = live_ws_->Connect(url.c_str()); !connected) {
             out_error = "Live WebSocket connect failed";
             live_ws_.reset();
             return false;
         }
+        live_ws_base_ = base;
 
         if (!is_rt) {
             // GPT-Live (/v1/live/sessions): send session.start first, then wait for session.started
@@ -2151,18 +2172,8 @@ bool OpenaiProtocol::TranscribeWav(const std::vector<int16_t>& pcm, std::string&
             vTaskDelay(pdMS_TO_TICKS(200));
         }
 
-        esp_http_client_config_t http_cfg = {};
-        http_cfg.url                      = url.c_str();
-        http_cfg.method                   = HTTP_METHOD_POST;
-        http_cfg.timeout_ms               = kHttpTimeoutMs;
-        http_cfg.buffer_size              = 4096;
-        http_cfg.buffer_size_tx           = 2048;
-
-        esp_http_client_handle_t client = esp_http_client_init(&http_cfg);
-        if (!client) {
-            out_error = "Failed to init STT HTTP client";
-            continue;
-        }
+        auto* client = create_https_post(url, out_error, kHttpTimeoutMs);
+        if (!client) continue;
 
         esp_http_client_set_header(client, "Authorization", auth_hdr.c_str());
         esp_http_client_set_header(client, "Content-Type", ctype_hdr.c_str());
@@ -2480,18 +2491,8 @@ bool OpenaiProtocol::StreamTtsAudio(const std::string& text, std::string& out_er
     std::string req_body = json_to_string(req);
     cJSON_Delete(req);
 
-    esp_http_client_config_t http_cfg = {};
-    http_cfg.url                      = url.c_str();
-    http_cfg.method                   = HTTP_METHOD_POST;
-    http_cfg.timeout_ms               = kHttpTimeoutMs;
-    http_cfg.buffer_size              = 8192;
-    http_cfg.buffer_size_tx           = 1024;
-
-    esp_http_client_handle_t client = esp_http_client_init(&http_cfg);
-    if (!client) {
-        out_error = "Failed to init TTS HTTP client";
-        return false;
-    }
+    auto* client = create_https_post(url, out_error, kHttpTimeoutMs, 8192, 1024);
+    if (!client) return false;
 
     std::string auth_hdr = "Bearer " + cfg.apiKey;
     esp_http_client_set_header(client, "Authorization", auth_hdr.c_str());

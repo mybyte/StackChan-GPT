@@ -13,7 +13,7 @@ __attribute__((weak)) std::string get_server_url()
 #ifdef CONFIG_STACKCHAN_SERVER_URL
     return CONFIG_STACKCHAN_SERVER_URL;
 #else
-    return "http://localhost:3000";
+    return {};
 #endif
 }
 

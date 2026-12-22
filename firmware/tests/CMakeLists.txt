@@ -9,6 +9,11 @@ target_include_directories(app_visibility_test PRIVATE ../main)
 target_compile_features(app_visibility_test PRIVATE cxx_std_17)
 add_test(NAME app_visibility_test COMMAND $<TARGET_FILE:app_visibility_test>)
 
+add_executable(openai_endpoint_test openai_endpoint_test.cpp)
+target_include_directories(openai_endpoint_test PRIVATE ../main)
+target_compile_features(openai_endpoint_test PRIVATE cxx_std_17)
+add_test(NAME openai_endpoint_test COMMAND $<TARGET_FILE:openai_endpoint_test>)
+
 add_executable(motion_math_test
     motion_math_test.cpp
     ../main/stackchan/motion/motion_math.cpp

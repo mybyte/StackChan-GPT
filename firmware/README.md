@@ -30,6 +30,8 @@ Modified M5Stack **StackChan** firmware (`ESP32-S3` / `M5Stack CoreS3`) that rep
 4. **Launcher and network services**
    - The source build includes Agent.ai and SETUP. **SETUP → Apps → App visibility** controls the Agent.ai icon independently of automatic startup. SETUP is always available.
    - Agent.ai keeps the animated face, camera and [voice-controlled music dance](#beat-synced-music-dance-v189). The separate Bluetooth choreography app and ESP-NOW remote have been removed.
+   - Account features require an HTTPS backend configured through `CONFIG_STACKCHAN_SERVER_URL`. The default setting leaves this backend disabled.
+   - These TLS settings govern application traffic over IP. DNS, SNTP and Bluetooth use separate protocols.
 
 ---
 
@@ -107,7 +109,7 @@ idf.py -p /dev/cu.usbmodem* flash monitor
 
 Ask a self-contained question such as "Search the web for today's Los Angeles news" or
 "What is the weather in Long Beach today?" The firmware exposes `self.web.search` to both
-HTTP chat and GPT-Live/Realtime voice. It calls `/v1/responses` with hosted `web_search`
+HTTPS chat and GPT-Live/Realtime voice. It calls `/v1/responses` with hosted `web_search`
 using `gpt-4.1-mini`, independently of your selected voice/chat model. The existing API key
 and base URL are reused. A custom base URL must support Responses and hosted web search.
 Search calls incur additional OpenAI API charges and may take longer than ordinary replies.

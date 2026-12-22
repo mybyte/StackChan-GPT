@@ -56,12 +56,12 @@ menu "StackChan Server"
 
 config STACKCHAN_SERVER_URL
     string "StackChan server base URL"
-    default "http://47.113.125.164:12800"
+    default ""
     help
-        Base URL (scheme + host + port, no trailing slash) of the StackChan backend.
-        The HAL composes endpoint paths like /stackChan/device/user,
-        /stackChan/apps and /stackChan/ws from this base. Override in your
-        sdkconfig.defaults.local to point at a self-hosted deployment.
+        HTTPS base URL (no trailing slash) of the optional StackChan backend.
+        Leave empty to disable services that require this backend.
+        The account service uses /stackChan/device/ paths under this base.
+        Override in sdkconfig.defaults.local for a self-hosted deployment.
 
 endmenu
 

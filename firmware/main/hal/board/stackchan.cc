@@ -10,6 +10,7 @@
 #include "settings.h"
 
 #include <esp_log.h>
+#include <esp_network.h>
 #include <driver/i2c_master.h>
 #include <wifi_station.h>
 #include <ssid_manager.h>
@@ -34,6 +35,28 @@
 #define XPOWERS_AXP2101_ICC_CHG_SET (0x62)
 
 namespace {
+
+// esp-ml307 routes non-TLS HTTP and WebSocket requests through CreateTcp().
+// Some callers dereference the transport unconditionally. Fail at Connect()
+// instead of returning nullptr, including for URLs supplied by upstream MCP,
+// asset and firmware update handlers.
+template <typename Transport>
+class DisabledTransport final : public Transport {
+public:
+    NetworkResult<> Connect(const std::string&, int) override
+    {
+        return this->Fail(NetworkError::InvalidArgument());
+    }
+
+    void Disconnect() override {}
+    int Send(const std::string&) override { return -1; }
+};
+
+class StackChanNetwork final : public EspNetwork {
+public:
+    std::unique_ptr<Tcp> CreateTcp(int) override { return std::make_unique<DisabledTransport<Tcp>>(); }
+    std::unique_ptr<Udp> CreateUdp(int) override { return std::make_unique<DisabledTransport<Udp>>(); }
+};
 
 struct LcdInitCommand {
     uint8_t command;
@@ -788,6 +811,12 @@ public:
                                             AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN, AUDIO_CODEC_AW88298_ADDR,
                                             AUDIO_CODEC_ES7210_ADDR, AUDIO_INPUT_REFERENCE, 66.0f);
         return &audio_codec;
+    }
+
+    NetworkInterface* GetNetwork() override
+    {
+        static StackChanNetwork network;
+        return &network;
     }
 
     virtual Display* GetDisplay() override

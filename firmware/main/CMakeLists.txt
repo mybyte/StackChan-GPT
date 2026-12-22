@@ -336,6 +336,17 @@ idf_component_register(SRCS ${SOURCES}
                         smooth_ui_toolkit
                     )
 
+# Existing sdkconfig files take precedence over sdkconfig.defaults.
+if(CONFIG_ESP_TLS_INSECURE OR CONFIG_ESP_TLS_SKIP_SERVER_CERT_VERIFY OR
+   CONFIG_MBEDTLS_ALLOW_WEAK_CERTIFICATE_VERIFICATION OR CONFIG_ESP_HTTPS_OTA_ALLOW_HTTP OR
+   CONFIG_USE_AUDIO_DEBUGGER OR CONFIG_USE_HOTSPOT_WIFI_PROVISIONING OR
+   NOT CONFIG_MBEDTLS_CERTIFICATE_BUNDLE OR NOT CONFIG_MBEDTLS_HAVE_TIME_DATE)
+    message(FATAL_ERROR
+        "StackChan requires verified TLS. "
+        "Migrate your sdkconfig to the security settings in sdkconfig.defaults. "
+        "Disable HTTP provisioning and UDP audio debugging.")
+endif()
+
 target_compile_features(${COMPONENT_LIB} PUBLIC cxx_std_23)
 target_compile_options(${COMPONENT_LIB} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++23>)
 

@@ -233,8 +233,8 @@ void set_config(const OpenaiConfig_t& config)
         settings.SetString("wake_word", clean_wake);
     }
 
-    mclog::tagInfo(_tag, "OpenAI config saved (name/wake={}, model={}, voice={}, base_url={})",
-                   clean_wake.empty() ? "StackChan" : clean_wake, config.chatModel, config.ttsVoice, config.baseUrl);
+    mclog::tagInfo(_tag, "OpenAI config saved (name/wake={}, model={}, voice={})",
+                   clean_wake.empty() ? "StackChan" : clean_wake, config.chatModel, config.ttsVoice);
     hal_sd_backup::request_save();
 }
 

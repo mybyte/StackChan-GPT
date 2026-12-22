@@ -5,6 +5,12 @@
 # reflashing via `SETUP -> Agent.ai -> OpenAI API` (QR Code / Web Portal)
 # or via Bluetooth (BLE Config Characteristic).
 
+# Add your own trusted root(s) to the public ESP-IDF bundle at build time.
+# Use a public CA certificate only. Keep the CA private key off the device.
+# CONFIG_MBEDTLS_CUSTOM_CERTIFICATE_BUNDLE=y
+# CONFIG_MBEDTLS_CUSTOM_CERTIFICATE_BUNDLE_PATH="certs/local-ca.pem"
+# CONFIG_STACKCHAN_SERVER_URL="https://stackchan.example.org"
+
 # CONFIG_OPENAI_API_KEY="sk-proj-..."
 # CONFIG_OPENAI_BASE_URL="https://api.openai.com/v1"
 # CONFIG_OPENAI_CHAT_MODEL="gpt-4o-mini"

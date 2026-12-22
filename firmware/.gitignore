@@ -65,6 +65,7 @@ obj/
 sdkconfig
 sdkconfig.old
 sdkconfig.defaults.local
+/certs/
 *.bin
 
 xiaozhi-esp32/
