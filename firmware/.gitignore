@@ -65,6 +65,8 @@ obj/
 sdkconfig
 sdkconfig.old
 sdkconfig.defaults.local
+# Local SD-backup key material must never be published with firmware builds.
+/.private/
 /certs/
 *.bin
 
