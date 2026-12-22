@@ -312,6 +312,8 @@ idf_component_register(SRCS ${SOURCES}
                         esp_https_server
                         nvs_flash
                         esp_partition
+                        bootloader_support
+                        esp_hw_support
                         mbedtls
                         espressif__cjson
                         esp_eth
