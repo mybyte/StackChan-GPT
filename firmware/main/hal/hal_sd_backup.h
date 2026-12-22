@@ -5,12 +5,15 @@
  */
 #pragma once
 #include "hal_openai.h"
+#include "admin_security.h"
+#include <memory>
 #include <string>
 #include <vector>
 
-// Mirrors Wi-Fi credentials and OpenAI settings to the microSD card so they
-// survive full-flash updates (which wipe NVS).
+// Key storage is separate from both the ordinary settings NVS and the SD card.
 namespace hal_sd_backup {
+
+void init_key();
 
 struct WifiCredential_t {
     std::string ssid;
@@ -20,6 +23,7 @@ struct WifiCredential_t {
 struct Backup_t {
     std::vector<WifiCredential_t> wifi;
     OpenaiConfig_t openai;  // Only fields that were explicitly stored; empty fields mean "unset".
+    std::unique_ptr<admin::Identity> identity;
 };
 
 struct LoadResult_t {

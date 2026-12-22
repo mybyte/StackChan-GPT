@@ -12,6 +12,8 @@ Open **SETUP → Agent.ai → OpenAI API** on the device. Scan the HTTPS QR code
 
 ## Quick Flash (`StackChan-GPT-v1.8.11.bin`)
 
+**Legacy image.** This release writes plaintext backups. Remove any card containing an encrypted backup before running older firmware to prevent it from overwriting the backup.
+
 **Easiest method:** Download/flash the firmware from the [`m5stack burner page`](https://burner.m5stack.com/device/stackchan)
 
 **From terminal:**
@@ -21,45 +23,22 @@ A pre-built merged firmware image for the 16 MB ESP32-S3 board ([`StackChan-GPT-
 esptool.py --chip esp32s3 -p /dev/cu.usbmodem* -b 460800 write_flash 0x0 StackChan-GPT-v1.8.11.bin
 ```
 
-Before flashing a merged image at `0x0`, make sure your microSD configuration backup is current. The image includes blank gaps over the NVS settings area. The binary contains no API key or Wi-Fi credentials. See [v1.8.9 dance notes](docs/DANCE_v1.8.9.md), [v1.8.7 web search notes](docs/WEB_SEARCH_v1.8.7.md), and [idle camera notes](docs/IDLE_CAMERA_TRACKING_v1.8.7.md).
+Flashing this merged image at `0x0` overwrites the NVS settings area. The binary contains no API key or Wi-Fi credentials. See [v1.8.9 dance notes](docs/DANCE_v1.8.9.md), [v1.8.7 web search notes](docs/WEB_SEARCH_v1.8.7.md), and [idle camera notes](docs/IDLE_CAMERA_TRACKING_v1.8.7.md).
 
 <img src="https://github.com/j15marti/StackChan-GPT/blob/main/docs/settings_page.png?raw=true" width="300" alt="Settings_Page">
 <img src="https://github.com/j15marti/StackChan-GPT/blob/main/docs/settings2.png?raw=true" width="300" alt="Settings_Page">
 ## Settings persistence (NVS + microSD)
 
-Wi-Fi credentials and OpenAI settings (API key, base URL, models, TTS voice, system prompt, wake word) live in **NVS** on the ESP32 and are mirrored to the microSD card whenever they change (web portal, on-device UI, BLE, or a successful Wi-Fi connect).
+The current source build keeps settings in the ESP32's NVS and saves a version 2 backup to `/sdcard/stackchan_config.json`. AES-256-GCM protects Wi-Fi passwords, the OpenAI API key and the HTTPS certificate and private key. Network names, the API base URL, prompts and other settings remain readable. Use the HTTPS portal to change the base URL.
 
-| Path | Role |
-|------|------|
-| NVS (`openai`, Wi-Fi SSID manager) | Primary runtime store |
-| `/sdcard/stackchan_config.json` | Full backup (Wi-Fi list + OpenAI fields) |
-| `/sdcard/openai_key.txt` or `/sdcard/api_key.txt` | Optional plain-text API key import / mirror |
+**First installation requires the new partition table.** An app-only update cannot add the separate `backup_key` partition. Build from source and choose how to store the key before first boot.
 
-**Boot sync:** if NVS is empty after a wipe but the SD card has a backup → restore into NVS. If NVS has settings and the card is missing or stale → write NVS → SD. Empty NVS never overwrites a good SD backup.
+- **For ordinary updates**, use `idf.py flash`. On first boot the device generates a key in the blank partition. OTA and ordinary updates preserve it.
+- **For recovery after a full chip erase**, [provision and securely archive a key](firmware/README.md#method-3-encrypted-microsd-backup) before creating the backup. A full erase destroys the device's copy. The card alone cannot recover it.
 
-**Flash modes:**
+Encryption protects the removable card only. Anyone able to read internal flash can still read the settings and key.
 
-- **App-only flash** (`idf.py flash` / write starting at the OTA app partition, typically `0x20000`) **keeps NVS** at `0x9000` — settings survive without an SD card.
-- **Full merged image at `0x0`** (M5Burner / `esptool write_flash 0x0 StackChan-GPT-v*.bin`) **wipes NVS**. Keep a microSD inserted with a current `stackchan_config.json` so the next boot can restore Wi-Fi and the API key.
-
-Example `stackchan_config.json` schema (do not commit real secrets):
-
-```json
-{
-  "version": 1,
-  "wifi": [{ "ssid": "YourNetwork", "password": "..." }],
-  "openai": {
-    "api_key": "sk-...",
-    "base_url": "https://api.openai.com/v1",
-    "chat_model": "gpt-4o-mini",
-    "stt_model": "whisper-1",
-    "tts_model": "tts-1",
-    "tts_voice": "nova",
-    "sys_prompt": "...",
-    "wake_word": "StackChan"
-  }
-}
-```
+The firmware imports older plaintext backups on boot. Check the card for leftover plaintext files after migration. Deleting a file may leave recoverable data on the card.
 
 ## Highlights (`v1.8.11`)
 

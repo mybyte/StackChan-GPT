@@ -156,9 +156,12 @@ static bool restore_missing_config(const OpenaiConfig_t& backup)
             restored = true;
         }
     };
-    const std::string clean_backup_key = sanitize_api_key(backup.apiKey);
-    restore_once("api_key", stored.apiKey, clean_backup_key);
-    restore_once("base_url", stored.baseUrl, backup.baseUrl);
+    // Keep each credential paired with its authenticated destination. Never
+    // apply a card's URL to an existing key or move its key to a different URL.
+    if (stored.apiKey.empty() && (stored.baseUrl.empty() || stored.baseUrl == backup.baseUrl)) {
+        restore_once("base_url", stored.baseUrl, backup.baseUrl);
+        restore_once("api_key", stored.apiKey, sanitize_api_key(backup.apiKey));
+    }
     restore_once("chat_model", stored.chatModel, backup.chatModel);
     restore_once("stt_model", stored.sttModel, backup.sttModel);
     restore_once("tts_model", stored.ttsModel, backup.ttsModel);

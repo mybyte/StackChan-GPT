@@ -6,6 +6,7 @@
 #include "hal.h"
 #include "idle_camera_tracker.h"
 #include "hal_openai.h"
+#include "hal_sd_backup.h"
 #include "hal_toggles.h"
 #include <memory>
 #include <mooncake_log.h>
@@ -26,6 +27,9 @@ Hal& GetHAL()
 void Hal::init()
 {
     mclog::tagInfo(_tag, "init");
+
+    // Must run before ADC, Wi-Fi or Bluetooth take ownership of the entropy source.
+    hal_sd_backup::init_key();
 
     // Initialize NVS
     esp_err_t ret = nvs_flash_init();

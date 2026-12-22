@@ -38,9 +38,9 @@ Modified M5Stack **StackChan** firmware (`ESP32-S3` / `M5Stack CoreS3`) that rep
 
 ## HTTPS and admin access
 
-When Agent.ai or its setup screen starts the portal with Wi-Fi connected, StackChan loads the HTTPS identity from NVS. If no identity exists, it generates a device-specific P-256 key and self-signed certificate.
+When Agent.ai or its setup screen starts the portal with Wi-Fi connected, StackChan loads the HTTPS identity from NVS. If no identity exists, it generates a device-specific P-256 key and self-signed certificate. The encrypted microSD backup can restore the same certificate and private key before the portal starts, preserving the fingerprint.
 
-The salted PBKDF2-HMAC-SHA256 admin password verifier stays in NVS only. After an NVS erase, set a new admin password.
+The salted PBKDF2-HMAC-SHA256 admin password verifier stays in NVS only. After an NVS erase, set a new admin password even if the certificate was restored.
 
 Port 80 only returns an [HTTP 308 redirect](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/308) to HTTPS on port 443 for all supported methods. **Start directly with HTTPS for credentials and API requests.** A redirect preserves the method and body, but the first HTTP request has already crossed the network in cleartext.
 
@@ -83,16 +83,45 @@ Edit `firmware/main/openai_config.h` before building:
 #define OPENAI_WIFI_PASSWORD_DEFAULT "Your_WiFi_Password"
 ```
 
-### Method 3: microSD backup / restore (survives full `0x0` flash)
-On every save of Wi-Fi or OpenAI settings, firmware writes `/sdcard/stackchan_config.json` when a card is mounted (GPIO35 is remuxed safely around LCD D/C for the session). You can also drop a one-line key in `/sdcard/openai_key.txt` or `/sdcard/api_key.txt`.
+### Method 3. Encrypted microSD backup
 
-On boot (`hal_openai::apply_boot_defaults` → `restore_from_sd_card`):
+**First install.** Build from source and flash the updated partition table along with the firmware. An app-only update cannot add the key partition. The bundled v1.8.11 image predates encrypted backups. Remove the card before running older firmware, which can overwrite encrypted data with plaintext.
 
-1. Empty NVS + SD backup present → restore Wi-Fi / OpenAI fields into NVS.
-2. NVS populated + SD missing/outdated → snapshot NVS back to the card.
-3. Empty NVS never clobbers an existing good SD backup.
+The firmware saves `/sdcard/stackchan_config.json` (version 2) when settings change or the portal first creates its HTTPS identity. At boot it restores the Wi-Fi list if empty, fills missing OpenAI settings and restores the HTTPS identity if absent from NVS.
 
-**Flashing tip:** `idf.py flash` (app partition only) preserves NVS at `0x9000`. Flashing the merged `StackChan-GPT-v*.bin` at `0x0` (or M5Burner full erase) wipes NVS — leave the microSD in so settings come back on the next boot.
+| Backup field | Protection |
+| --- | --- |
+| Wi-Fi password | AES-256-GCM, bound to its SSID |
+| OpenAI API key | AES-256-GCM, bound to the API base URL |
+| HTTPS certificate and private key | AES-256-GCM, both stored in DER format |
+| SSIDs, base URL, models, voice, prompt and wake word | Readable JSON |
+
+Use the HTTPS portal to change the base URL. Editing an SSID or URL in the file invalidates the associated encrypted field. Keep secrets out of the readable fields.
+
+#### Choose how to provision the backup key
+
+For ordinary updates, use `idf.py flash` from the firmware directory. On first boot, the device generates a random 32-byte key if the writable `backup_key` partition at `0xF00000` is blank. This partition is separate from NVS. The firmware does not burn eFuses. **Protection covers data on the card only.** Internal flash still contains readable credentials and the backup key.
+
+For recovery after a full chip erase, provision a key you can archive **before the first backup**. Activate ESP-IDF and [fetch dependencies](#1-fetch-dependencies), then run these commands from the repository root. Replace `PORT` with the device's serial port.
+
+```sh
+cd firmware
+python backup_key.py generate
+idf.py build
+python backup_key.py flash -p PORT
+```
+
+Generate the key only once. The command refuses to overwrite the Git-ignored file `.private/backup_key.bin`. Archive this file securely and separately from the card. Use a distinct key per device. Devices sharing a key can decrypt each other's backups.
+
+The helper uses esptool 5 to check for a blank partition or a matching key before flashing. If the check fails, it stops without writing. Use the original key file to recover an existing backup. Standard `idf.py flash` and `idf.py merge-bin` never include the private key file.
+
+**Changing keys can make old backups permanently unreadable.** To intentionally switch from a generated device key to a local key, first check that all settings and the HTTPS identity are present in NVS. Remove the old card, then use `python backup_key.py flash -p PORT --replace-key` without erasing NVS. Reboot with a fresh card to save a new backup. Keep the old card and any archived key until the new backup has been verified.
+
+#### Updates, recovery and migration
+
+- OTA and normal `idf.py flash` updates preserve NVS and the key. With the current layout, writing a merged image at `0x0` without erasing the entire chip overwrites NVS but leaves the key intact. Insert the backup card before boot to restore the saved settings.
+- A full chip erase destroys both NVS and the key. Restore the original key file to `.private/backup_key.bin`, rebuild and run `python backup_key.py flash -p PORT` with the backup card inserted. Without the original key, start over with a fresh card and configure the device again. The SD backup cannot recover its own key.
+- On boot, the firmware imports version 1 JSON and legacy `openai_key.txt` or `api_key.txt` files. It removes matching plaintext files only after verifying the encrypted backup. Check and handle any unmatched copies manually. Deletion can leave recoverable plaintext on flash media. Use a fresh card if old traces are a concern.
 
 ---
 

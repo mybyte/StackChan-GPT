@@ -3,6 +3,7 @@
 #include "admin_identity_store.h"
 #include "admin_pages.h"
 #include "hal_openai.h"
+#include "hal_sd_backup.h"
 
 #include <esp_https_server.h>
 #include <esp_log.h>
@@ -87,6 +88,7 @@ bool init_security(admin::Identity& identity)
         const auto ip = WifiManager::GetInstance().GetIpAddress();
         if (inet_pton(AF_INET, ip.c_str(), address.data()) != 1 || !identity.generate(address) ||
             !identity.validate(fingerprint) || !store(kIdentityKey, &identity, sizeof(identity))) return false;
+        hal_sd_backup::request_save();
     }
 
     // Only absence allows setup. Never reset a password after a storage or format error.
@@ -405,3 +407,24 @@ void show_web_setup_code(bool visible)
 }
 
 }  // namespace hal_openai
+
+namespace admin {
+
+IdentityState read_identity(Identity& out)
+{
+    std::lock_guard<std::mutex> guard(hal_openai::lifecycle);
+    std::string digest;
+    return hal_openai::read_identity_locked(out, digest);
+}
+
+bool restore_identity(const Identity& identity)
+{
+    std::lock_guard<std::mutex> guard(hal_openai::lifecycle);
+    // A length query detects an existing blob without copying the private key.
+    if (hal_openai::load(hal_openai::kIdentityKey, nullptr, sizeof(identity)) != ESP_ERR_NVS_NOT_FOUND) return false;
+    std::string digest;
+    return psa_crypto_init() == PSA_SUCCESS && identity.validate(digest) &&
+           hal_openai::store(hal_openai::kIdentityKey, &identity, sizeof(identity));
+}
+
+}  // namespace admin

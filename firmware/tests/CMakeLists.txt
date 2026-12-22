@@ -78,6 +78,24 @@ target_include_directories(openai_web_search_test PRIVATE ../main/hal "${CJSON_D
 target_compile_features(openai_web_search_test PRIVATE cxx_std_17)
 add_test(NAME openai_web_search_test COMMAND $<TARGET_FILE:openai_web_search_test>)
 
+if(MBEDTLS_SOURCE_DIR)
+    add_library(backup_test_support STATIC
+        ../main/hal/admin_security.cpp ../main/hal/backup_cipher.cpp
+        ../main/hal/backup_codec.cpp ../main/hal/backup_store.cpp "${CJSON_DIR}/cJSON.c")
+    target_include_directories(backup_test_support PUBLIC ../main "${CJSON_DIR}")
+    target_compile_features(backup_test_support PUBLIC cxx_std_17)
+    target_link_libraries(backup_test_support PUBLIC mbedx509 tfpsacrypto)
+    if(WIN32)
+        target_link_libraries(backup_test_support PUBLIC bcrypt ws2_32)
+    endif()
+    foreach(part IN ITEMS codec store)
+        set(test_name backup_${part}_test)
+        add_executable(${test_name} ${test_name}.cpp)
+        target_link_libraries(${test_name} PRIVATE backup_test_support)
+        add_test(NAME ${test_name} COMMAND ${test_name})
+    endforeach()
+endif()
+
 add_executable(robot_dance_beat_test
     robot_dance_beat_test.cpp
 )
