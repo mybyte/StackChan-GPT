@@ -213,10 +213,6 @@ public:
     WifiStatus getWifiStatus();
     void startSntp();
 
-    /* --------------------------------- EzData --------------------------------- */
-    void startEzDataService(std::function<void(std::string_view)> onStartLog);
-    uitk::Signal<std::string_view> onEzdataPairCode;
-
     /* ------------------------------- User Acount ------------------------------ */
     UserAccountInfo_t getUserAccountInfo();
     bool updateAccountInfo(std::function<void(std::string_view)> onLog);
