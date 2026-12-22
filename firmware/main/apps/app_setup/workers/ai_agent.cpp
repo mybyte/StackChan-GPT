@@ -38,7 +38,9 @@ OpenaiSetupWorker::OpenaiSetupWorker()
             loading_page->setMessage(msg);
         });
 
-        hal_openai::start_web_config_server();
+        if (hal_openai::start_web_config_server()) {
+            hal_openai::show_web_setup_code(true);
+        }
         GetHAL().lvglLock();
     }
 
@@ -85,7 +87,9 @@ OpenaiSetupWorker::OpenaiSetupWorker()
     _qrcode_portal->setSize(86);
     _qrcode_portal->setDarkColor(lv_color_hex(0x221C5B));
     _qrcode_portal->setLightColor(lv_color_hex(0xD2E3FF));
-    _qrcode_portal->update(hal_openai::get_web_config_url());
+    if (hal_openai::is_web_config_server_running()) {
+        _qrcode_portal->update(hal_openai::get_web_config_url());
+    }
     _qrcode_portal->align(LV_ALIGN_LEFT_MID, 14, 16);
 
     _label_key_status = std::make_unique<Label>(_card_info->get());
@@ -120,11 +124,21 @@ OpenaiSetupWorker::OpenaiSetupWorker()
     _btn_back->label().setText("Done");
     _btn_back->onClick().connect([this]() { _back_clicked = true; });
 
+    _label_fingerprint = std::make_unique<Label>(_panel->get());
+    _label_fingerprint->setTextFont(&lv_font_montserrat_14);
+    _label_fingerprint->setTextColor(lv_color_hex(0x26206A));
+    _label_fingerprint->align(LV_ALIGN_TOP_MID, 0, 372);
+    const auto hash = hal_openai::web_certificate_fingerprint();
+    if (hash.size() == 64) {
+        _label_fingerprint->setText(fmt::format("HTTPS certificate (SHA-256)\n{}\n{}\n{}\n{}",
+            hash.substr(0, 16), hash.substr(16, 16), hash.substr(32, 16), hash.substr(48)));
+    }
     refresh_labels();
 }
 
 OpenaiSetupWorker::~OpenaiSetupWorker()
 {
+    hal_openai::show_web_setup_code(false);
 }
 
 void OpenaiSetupWorker::refresh_labels()
@@ -132,7 +146,13 @@ void OpenaiSetupWorker::refresh_labels()
     auto cfg = hal_openai::get_config();
     _label_key_status->setText(
         fmt::format("Name: {}\nKey: {}", cfg.wakeWord, hal_openai::mask_api_key(cfg.apiKey)));
-    _label_url->setText(fmt::format("Web Portal:\n{}", hal_openai::get_web_config_url()));
+    const auto code = hal_openai::web_setup_code();
+    if (!hal_openai::is_web_config_server_running()) {
+        _label_url->setText("HTTPS unavailable");
+    } else {
+        _label_url->setText(fmt::format("{}\n{}", code ? fmt::format("Code: {}", code) : "Web Portal:",
+                                        hal_openai::get_web_config_url()));
+    }
     _btn_voice->label().setText(fmt::format("Voice: {} (Tap)", _openai_voices[_voice_index]));
     _btn_model->label().setText(fmt::format("Model: {} (Tap)", _openai_models[_model_index]));
 }

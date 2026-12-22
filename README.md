@@ -4,6 +4,12 @@
 
 This repository contains the official [m5stack/StackChan](https://github.com/m5stack/StackChan) firmware modified to use the **OpenAI API** directly when the **`GPT-Live`** (`Agent.ai`) app is selected on the device, without signing into or activating against the original Xiaozhi / M5Stack AI server.
 
+## HTTPS administration (source build)
+
+**The bundled v1.8.11 binary predates the security changes.** Build and flash the [current firmware](firmware/README.md#build--flash-instructions) to use verified HTTPS/WSS, the device-specific certificate, and password-protected administration.
+
+Open **SETUP → Agent.ai → OpenAI API** on the device. Scan the HTTPS QR code, compare the certificate fingerprint on the display, and enter the setup code to choose an admin password. See [HTTPS setup and private CAs](firmware/README.md#https-and-admin-access).
+
 ## Quick Flash (`StackChan-GPT-v1.8.11.bin`)
 
 **Easiest method:** Download/flash the firmware from the [`m5stack burner page`](https://burner.m5stack.com/device/stackchan)

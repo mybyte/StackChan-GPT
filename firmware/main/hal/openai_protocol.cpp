@@ -752,15 +752,14 @@ bool OpenaiProtocol::Start()
         on_connected_();
     }
 
+    const bool portal_ready = hal_openai::start_web_config_server();
     if (!hal_openai::has_api_key()) {
-        hal_openai::start_web_config_server();
-        std::string url = hal_openai::get_web_config_url();
-        ESP_LOGW(TAG, "OpenAI API key not configured yet. Set it at %s or firmware/main/openai_config.h", url.c_str());
-        Application::GetInstance().Schedule([url]() {
+        std::string message = portal_ready ? "Set OpenAI Key at:\n" + hal_openai::get_web_config_url()
+                                           : "HTTPS unavailable. Open SETUP > Agent.ai";
+        Application::GetInstance().Schedule([message]() {
             auto* display = Board::GetInstance().GetDisplay();
             if (display) {
-                std::string msg = "Set OpenAI Key at:\n" + url;
-                display->SetChatMessage("system", msg.c_str());
+                display->SetChatMessage("system", message.c_str());
             }
         });
     } else {

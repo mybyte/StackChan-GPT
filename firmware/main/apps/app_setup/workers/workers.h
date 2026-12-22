@@ -427,6 +427,7 @@ private:
     std::unique_ptr<uitk::lvgl_cpp::Label> _label_title;
     std::unique_ptr<uitk::lvgl_cpp::Label> _label_key_status;
     std::unique_ptr<uitk::lvgl_cpp::Label> _label_url;
+    std::unique_ptr<uitk::lvgl_cpp::Label> _label_fingerprint;
     std::unique_ptr<uitk::lvgl_cpp::Qrcode> _qrcode_portal;
     std::unique_ptr<uitk::lvgl_cpp::Button> _btn_voice;
     std::unique_ptr<uitk::lvgl_cpp::Button> _btn_model;

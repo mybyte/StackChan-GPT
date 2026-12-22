@@ -14,6 +14,23 @@ target_include_directories(openai_endpoint_test PRIVATE ../main)
 target_compile_features(openai_endpoint_test PRIVATE cxx_std_17)
 add_test(NAME openai_endpoint_test COMMAND $<TARGET_FILE:openai_endpoint_test>)
 
+# Optional host build against the same Mbed TLS major version as ESP-IDF 6.1.
+set(MBEDTLS_SOURCE_DIR "" CACHE PATH "Extracted Mbed TLS 4.1 release archive")
+if(MBEDTLS_SOURCE_DIR)
+    set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
+    set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+    set(GEN_FILES OFF CACHE BOOL "" FORCE)
+    add_subdirectory("${MBEDTLS_SOURCE_DIR}" mbedtls EXCLUDE_FROM_ALL)
+    add_executable(admin_security_test admin_security_test.cpp ../main/hal/admin_security.cpp)
+    target_include_directories(admin_security_test PRIVATE ../main)
+    target_compile_features(admin_security_test PRIVATE cxx_std_17)
+    target_link_libraries(admin_security_test PRIVATE mbedx509 tfpsacrypto)
+    if(WIN32)
+        target_link_libraries(admin_security_test PRIVATE bcrypt ws2_32)
+    endif()
+    add_test(NAME admin_security_test COMMAND $<TARGET_FILE:admin_security_test>)
+endif()
+
 add_executable(motion_math_test
     motion_math_test.cpp
     ../main/stackchan/motion/motion_math.cpp

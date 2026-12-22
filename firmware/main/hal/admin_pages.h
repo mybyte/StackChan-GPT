@@ -1,0 +1,321 @@
+/*
+ * SPDX-FileCopyrightText: 2026 StackChan-GPT Contributors
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#pragma once
+#include <array>
+#include <cstddef>
+
+namespace hal_openai {
+
+// Assemble complete, NUL-terminated pages in flash. No copying at request time.
+template <size_t... N>
+constexpr auto admin_page(const char (&...parts)[N])
+{
+    std::array<char, ((N - 1) + ...) + 1> result{};
+    size_t index = 0;
+    auto append = [&](const auto& text) {
+        for (size_t i = 0; i + 1 < sizeof(text); ++i) result[index++] = text[i];
+    };
+    (append(parts), ...);
+    return result;
+}
+
+inline constexpr char kAdminHead[] = R"html(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>StackChan-GPT | Agent.ai</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --accent:#10b981; --text:#f8fafc; --muted:#94a3b8; --border:#334155; }
+  * { box-sizing:border-box; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+  body { margin:0; padding:20px; background:var(--bg); color:var(--text); }
+  .wrap { max-width:540px; margin:0 auto; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:16px; padding:22px; margin-bottom:16px; box-shadow:0 10px 25px rgba(0,0,0,0.3); }
+  h1,h2 { margin:0 0 6px; font-size:22px; color:#34d399; }
+  h2 { font-size:18px; }
+  a { color:#6ee7b7; }
+  fieldset { border:0; margin:0; padding:0; min-width:0; }
+  p.sub { margin:0 0 18px; color:var(--muted); font-size:14px; }
+  label { display:block; font-size:13px; font-weight:600; margin:12px 0 6px; color:#cbd5e1; }
+  input, select, textarea { width:100%; padding:10px 12px; border-radius:10px; border:1px solid var(--border); background:#0f172a; color:var(--text); font-size:14px; }
+  textarea { min-height:80px; resize:vertical; }
+  .row { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+  button { width:100%; padding:12px; border:none; border-radius:10px; font-size:15px; font-weight:600; cursor:pointer; margin-top:14px; }
+  .btn-primary { background:var(--accent); color:#052e16; }
+  .btn-secondary { background:#2563eb; color:#fff; }
+  button:disabled { opacity:.6; cursor:wait; }
+  #logout { float:right; margin:0; width:auto; background:none; padding:4px; color:#6ee7b7; }
+  .badge { display:inline-block; padding:4px 10px; border-radius:999px; font-size:12px; font-weight:600; background:#064e3b; color:#6ee7b7; margin-bottom:10px; }
+  [role=status] { margin-top:12px; font-size:14px; text-align:center; overflow-wrap:anywhere; }
+  @media(max-width:420px) { .row { grid-template-columns:1fr; gap:0; } }
+</style>
+<script>
+const byId = id => document.getElementById(id);
+function validatedPassword() {
+  const password = byId('newPassword').value;
+  const bytes = new TextEncoder().encode(password).length;
+  if (bytes < 12 || bytes > 128) throw Error('Use 12 to 128 UTF-8 bytes for the password.');
+  if (password !== byId('confirmPassword').value) throw Error('The passwords do not match.');
+  return password;
+}
+async function request(path, data) {
+  const options = {cache:'no-store', mode:'same-origin', redirect:'error'};
+  if (data) {
+    options.method = 'POST';
+    options.headers = {'Content-Type':'application/json', 'X-StackChan':'1'};
+    options.body = JSON.stringify(data);
+  }
+  const response = await fetch(path, options);
+  if (response.status === 401 && !byId('accessForm')) {
+    location.replace('/');
+    throw Error('Session expired. Please sign in again.');
+  }
+  const result = await response.json().catch(() => null);
+  if (!response.ok || !result || result.ok === false) {
+    throw Error(result?.message || 'Request failed. Please try again.');
+  }
+  return result;
+}
+window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
+</script>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <noscript>Enable JavaScript to manage StackChan.</noscript>
+)html";
+
+inline constexpr char kNewPassword[] = R"html(
+      <label for="newPassword">New password</label>
+      <input id="newPassword" type="password" autocomplete="new-password" maxlength="128" required aria-describedby="hint">
+      <p class="sub" id="hint">Use 12 to 128 UTF-8 bytes. Some characters count as several bytes.</p>
+      <label for="confirmPassword">Confirm new password</label>
+      <input id="confirmPassword" type="password" autocomplete="new-password" maxlength="128" required>
+)html";
+
+inline constexpr char kAccessEnd[] = R"html(
+    </form>
+    <div id="status" role="status"></div>
+  </div>
+</div>
+<script>
+byId('accessForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = byId('submit');
+  const status = byId('status');
+  button.disabled = true;
+  status.textContent = 'Signing in...';
+  try {
+    if (byId('code')) {
+      await request('/api/setup', {code:byId('code').value, password:validatedPassword()});
+    } else {
+      await request('/api/login', {password:byId('password').value});
+    }
+    byId('accessForm').reset();
+    location.reload();
+  } catch (error) {
+    status.textContent = error.message;
+    button.disabled = false;
+  }
+});
+</script>
+</body>
+</html>
+)html";
+
+inline constexpr auto kSetupHtml = admin_page(kAdminHead, R"html(
+    <div class="badge">StackChan-GPT</div>
+    <h1>Set an admin password</h1>
+    <p class="sub">On your StackChan, open SETUP &gt; Agent.ai to find the setup code.</p>
+    <form id="accessForm" method="post">
+      <label for="code">8-digit setup code</label>
+      <input id="code" inputmode="numeric" pattern="[0-9]{8}" maxlength="8" autocomplete="one-time-code" required>
+)html", kNewPassword, R"html(
+      <button id="submit" class="btn-primary">Set password and sign in</button>
+)html", kAccessEnd);
+
+inline constexpr auto kLoginHtml = admin_page(kAdminHead, R"html(
+    <div class="badge">StackChan-GPT</div>
+    <h1>Admin sign-in</h1>
+    <form id="accessForm" method="post">
+      <label for="password">Admin password</label>
+      <input id="password" type="password" autocomplete="current-password" maxlength="128" required>
+      <button id="submit" class="btn-primary">Sign in</button>
+)html", kAccessEnd);
+
+inline constexpr auto kWebPortalHtml = admin_page(kAdminHead, R"html(
+    <button id="logout" type="button">Sign out</button>
+    <h1>StackChan-GPT (Agent.ai)</h1>
+    <div id="logoutStatus" role="status"></div>
+    <div class="badge" id="keyBadge">Loading...</div>
+    <form id="cfgForm" method="post">
+    <fieldset id="settings" disabled>
+      <label for="wakeWord">Device Name / Wake Word ("What is my name?")</label>
+      <input type="text" id="wakeWord" placeholder="StackChan">
+      <label for="apiKey">OpenAI API Key</label>
+      <input type="password" id="apiKey" placeholder="sk-proj-..." autocomplete="off">
+      <label for="baseUrl">OpenAI Base URL (HTTPS only)</label>
+      <input type="url" id="baseUrl" placeholder="https://api.openai.com/v1" required pattern="https://.+" title="Enter an HTTPS URL">
+      <div class="row">
+        <div>
+          <label for="chatModel">Chat Model</label>
+          <select id="chatModel">
+            <option value="gpt-live">gpt-live (Realtime Live WS)</option>
+            <option value="gpt-5.4-nano">gpt-5.4-nano</option>
+            <option value="gpt-5.5">gpt-5.5</option>
+            <option value="gpt-5.6-terra">gpt-5.6-terra</option>
+            <option value="gpt-4o-mini">gpt-4o-mini (Fast)</option>
+            <option value="gpt-4o">gpt-4o</option>
+            <option value="gpt-4.1-mini">gpt-4.1-mini</option>
+            <option value="gpt-4.1">gpt-4.1</option>
+          </select>
+        </div>
+        <div>
+          <label for="ttsVoice">TTS Voice</label>
+          <select id="ttsVoice">
+            <option value="marin">marin (GPT-Live)</option>
+            <option value="cedar">cedar (GPT-Live)</option>
+            <option value="nova">nova</option>
+            <option value="alloy">alloy</option>
+            <option value="shimmer">shimmer</option>
+            <option value="echo">echo</option>
+            <option value="fable">fable</option>
+            <option value="onyx">onyx</option>
+            <option value="coral">coral</option>
+            <option value="ash">ash</option>
+            <option value="sage">sage</option>
+          </select>
+        </div>
+      </div>
+      <div class="row">
+        <div>
+          <label for="sttModel">STT Model</label>
+          <input type="text" id="sttModel" placeholder="whisper-1">
+        </div>
+        <div>
+          <label for="ttsModel">TTS Model</label>
+          <input type="text" id="ttsModel" placeholder="tts-1">
+        </div>
+      </div>
+      <label for="systemPrompt">Robot Persona / System Prompt</label>
+      <textarea id="systemPrompt"></textarea>
+      <button id="save" type="submit" class="btn-primary">Save OpenAI Configuration</button>
+    </fieldset>
+    </form>
+    <button type="button" id="testBtn" class="btn-secondary">Test Servos &amp; RGB LEDs</button>
+    <div id="status" role="status"></div>
+    <p><a href="/web-search">Latest web search and source links</a></p>
+  </div>
+  <div class="card">
+    <h2>Change admin password</h2>
+    <form id="passwordForm" method="post">
+      <label for="currentPassword">Current password</label>
+      <input id="currentPassword" type="password" autocomplete="current-password" maxlength="128" required>
+)html", kNewPassword, R"html(
+      <button id="changePassword" class="btn-primary">Change password</button>
+    </form>
+    <div id="passwordStatus" role="status"></div>
+  </div>
+</div>
+<script>
+const fields = ['wakeWord', 'baseUrl', 'chatModel', 'ttsVoice', 'sttModel', 'ttsModel', 'systemPrompt'];
+async function loadCfg() {
+  const config = await request('/api/config');
+  byId('keyBadge').textContent = config.hasKey ? 'API key configured' : 'No API key configured';
+  for (const id of fields) {
+    const field = byId(id);
+    const value = config[id] || '';
+    if (value && field.options && !Array.from(field.options).some(option => option.value === value)) {
+      field.add(new Option(value, value));
+    }
+    field.value = value;
+  }
+  byId('settings').disabled = false;
+}
+async function run(button, status, action) {
+  byId(button).disabled = true;
+  byId(status).textContent = 'Please wait...';
+  try {
+    byId(status).textContent = await action();
+  } catch (error) {
+    byId(status).textContent = error.message;
+  } finally {
+    byId(button).disabled = false;
+  }
+}
+byId('cfgForm').addEventListener('submit', event => {
+  event.preventDefault();
+  run('save', 'status', async () => {
+    const payload = {apiKey:byId('apiKey').value.trim()};
+    for (const id of fields) payload[id] = byId(id).value.trim();
+    const url = new URL(payload.baseUrl);
+    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
+      throw Error('Enter an HTTPS base URL without credentials, a query or a fragment.');
+    }
+    const result = await request('/api/config', payload);
+    byId('apiKey').value = '';
+    await loadCfg();
+    return result.message || 'Configuration saved.';
+  });
+});
+byId('testBtn').addEventListener('click', () => run('testBtn', 'status', async () => {
+  await request('/api/test_hardware', {});
+  return 'Servo and RGB LED test finished.';
+}));
+byId('passwordForm').addEventListener('submit', event => {
+  event.preventDefault();
+  run('changePassword', 'passwordStatus', async () => {
+    await request('/api/password', {currentPassword:byId('currentPassword').value, password:validatedPassword()});
+    byId('passwordForm').reset();
+    return 'Admin password changed.';
+  });
+});
+byId('logout').addEventListener('click', () => run('logout', 'logoutStatus', async () => {
+  await request('/api/logout', {});
+  location.replace('/');
+  return 'Signed out.';
+}));
+loadCfg().catch(error => { byId('keyBadge').textContent = error.message; });
+</script>
+</body>
+</html>
+)html");
+
+inline constexpr char kWebSearchHtml[] = R"html(<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>StackChan web search</title>
+<style>body{font:18px system-ui;max-width:700px;margin:24px auto;padding:16px;line-height:1.5}
+#answer{white-space:pre-wrap}a{overflow-wrap:anywhere}</style>
+<h1>Latest web search</h1><p>Most recent result since startup. Refresh after another search.</p>
+<div id="answer">Loading...</div><p id="sources"></p><p><a href="/">OpenAI settings</a></p>
+<script>
+window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
+fetch('/api/web-search',{cache:'no-store', mode:'same-origin', redirect:'error'}).then(r=>{
+  if (r.status === 401) location.replace('/');
+  if (!r.ok) throw Error();
+  return r.json();
+}).then(d=>{
+  const answer=document.getElementById('answer');answer.textContent=d.ok?'':d.error;
+  if(d.ok){
+    const chars=Array.from(d.answer||'');let offset=0;
+    for(const c of (d.citations||[]).sort((a,b)=>a.start-b.start)){
+      if(!/^https?:\/\//.test(c.url)||c.start<offset||c.end>chars.length||c.end<=c.start)continue;
+      answer.append(document.createTextNode(chars.slice(offset,c.start).join('')));
+      const a=document.createElement('a');a.href=c.url;a.target='_blank';a.rel='noopener noreferrer';
+      a.textContent='['+(c.title||'Source')+']';answer.append(a);offset=c.end;
+    }
+    answer.append(document.createTextNode(chars.slice(offset).join('')));
+  }
+  if(d.ok) for(const [i,s] of (d.sources||[]).entries()) {
+    if(!/^https?:\/\//.test(s.url))continue;
+    const a=document.createElement('a');a.href=s.url;a.target='_blank';a.rel='noopener noreferrer';
+    a.textContent='['+(i+1)+'] '+(s.title||s.url);
+    document.getElementById('sources').append(a,document.createElement('br'));
+  }
+}).catch(()=>{document.getElementById('answer').textContent='Unable to load search result.'});
+</script></html>)html";
+
+}  // namespace hal_openai

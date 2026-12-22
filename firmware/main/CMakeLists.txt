@@ -309,6 +309,8 @@ idf_component_register(SRCS ${SOURCES}
                         esp_netif
                         esp_http_client
                         esp_http_server
+                        esp_https_server
+                        nvs_flash
                         mbedtls
                         espressif__cjson
                         esp_eth
@@ -340,9 +342,10 @@ idf_component_register(SRCS ${SOURCES}
 if(CONFIG_ESP_TLS_INSECURE OR CONFIG_ESP_TLS_SKIP_SERVER_CERT_VERIFY OR
    CONFIG_MBEDTLS_ALLOW_WEAK_CERTIFICATE_VERIFICATION OR CONFIG_ESP_HTTPS_OTA_ALLOW_HTTP OR
    CONFIG_USE_AUDIO_DEBUGGER OR CONFIG_USE_HOTSPOT_WIFI_PROVISIONING OR
-   NOT CONFIG_MBEDTLS_CERTIFICATE_BUNDLE OR NOT CONFIG_MBEDTLS_HAVE_TIME_DATE)
+   NOT CONFIG_MBEDTLS_CERTIFICATE_BUNDLE OR NOT CONFIG_MBEDTLS_HAVE_TIME_DATE OR
+   NOT CONFIG_ESP_HTTPS_SERVER_ENABLE OR NOT CONFIG_MBEDTLS_X509_CRT_WRITE_C)
     message(FATAL_ERROR
-        "StackChan requires verified TLS. "
+        "StackChan requires verified TLS, HTTPS server and X.509 writing. "
         "Migrate your sdkconfig to the security settings in sdkconfig.defaults. "
         "Disable HTTP provisioning and UDP audio debugging.")
 endif()

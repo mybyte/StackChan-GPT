@@ -4,15 +4,16 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hal_openai.h"
+#include "admin_pages.h"
+#include "admin_server.h"
+#include "tls_endpoint.h"
 #include "hal.h"
 #include "hal_sd_backup.h"
 #include <openai_config.h>
 #include <settings.h>
 #include <ssid_manager.h>
-#include <wifi_manager.h>
 #include <mooncake_log.h>
 #include <stackchan/stackchan.h>
-#include <esp_http_server.h>
 #include <cJSON.h>
 #include <atomic>
 #include <cmath>
@@ -28,7 +29,6 @@ static std::string _last_web_search = R"({"ok":false,"error":"No web search yet 
 static std::atomic<bool> _custom_led_active{false};
 static std::atomic<bool> _thinking_led_active{false};
 static std::atomic<uint32_t> _last_voice_playback_ms{0};
-static httpd_handle_t _http_server = nullptr;
 
 namespace hal_openai {
 
@@ -375,200 +375,29 @@ bool is_voice_playback_active()
     return (GetHAL().millis() - last) <= 220;
 }
 
-static const char kWebPortalHtml[] = R"rawliteral(
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>StackChan-GPT ? Agent.ai OpenAI Setup</title>
-<style>
-  :root { --bg:#0f172a; --card:#1e293b; --accent:#10b981; --text:#f8fafc; --muted:#94a3b8; --border:#334155; }
-  * { box-sizing:border-box; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
-  body { margin:0; padding:20px; background:var(--bg); color:var(--text); }
-  .wrap { max-width:540px; margin:0 auto; }
-  .card { background:var(--card); border:1px solid var(--border); border-radius:16px; padding:22px; margin-bottom:16px; box-shadow:0 10px 25px rgba(0,0,0,0.3); }
-  h1 { margin:0 0 6px; font-size:22px; color:#34d399; }
-  p.sub { margin:0 0 18px; color:var(--muted); font-size:14px; }
-  label { display:block; font-size:13px; font-weight:600; margin:12px 0 6px; color:#cbd5e1; }
-  input, select, textarea { width:100%; padding:10px 12px; border-radius:10px; border:1px solid var(--border); background:#0f172a; color:var(--text); font-size:14px; }
-  textarea { min-height:80px; resize:vertical; }
-  .row { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
-  button { width:100%; padding:12px; border:none; border-radius:10px; font-size:15px; font-weight:600; cursor:pointer; margin-top:14px; }
-  .btn-primary { background:var(--accent); color:#052e16; }
-  .btn-secondary { background:#3b82f6; color:#fff; }
-  .badge { display:inline-block; padding:4px 10px; border-radius:999px; font-size:12px; font-weight:600; background:#064e3b; color:#6ee7b7; margin-bottom:10px; }
-  #status { margin-top:12px; font-size:14px; text-align:center; min-height:20px; }
-</style>
-</head>
-<body>
-<div class="wrap">
-  <div class="card">
-    <div class="badge" id="keyBadge">Loading...</div>
-    <h1>StackChan-GPT (Agent.ai)</h1>
-    <p class="sub">Direct OpenAI Voice, Responses, Servo &amp; RGB LED Control ? No original server sign-in required.</p>
-    <form id="cfgForm">
-      <label>Device Name / Wake Word ("What is my name?")</label>
-      <input type="text" id="wakeWord" placeholder="StackChan">
-      <label>OpenAI API Key</label>
-      <input type="password" id="apiKey" placeholder="sk-proj-..." autocomplete="off">
-      <label>OpenAI Base URL</label>
-      <input type="text" id="baseUrl" placeholder="https://api.openai.com/v1">
-      <div class="row">
-        <div>
-          <label>Chat Model</label>
-          <select id="chatModel">
-            <option value="gpt-live">gpt-live (Realtime Live WS)</option>
-            <option value="gpt-5.4-nano">gpt-5.4-nano</option>
-            <option value="gpt-5.5">gpt-5.5</option>
-            <option value="gpt-5.6-terra">gpt-5.6-terra</option>
-            <option value="gpt-4o-mini">gpt-4o-mini (Fast)</option>
-            <option value="gpt-4o">gpt-4o</option>
-            <option value="gpt-4.1-mini">gpt-4.1-mini</option>
-            <option value="gpt-4.1">gpt-4.1</option>
-          </select>
-        </div>
-        <div>
-          <label>TTS Voice</label>
-          <select id="ttsVoice">
-            <option value="marin">marin (GPT-Live)</option>
-            <option value="cedar">cedar (GPT-Live)</option>
-            <option value="nova">nova</option>
-            <option value="alloy">alloy</option>
-            <option value="shimmer">shimmer</option>
-            <option value="echo">echo</option>
-            <option value="fable">fable</option>
-            <option value="onyx">onyx</option>
-            <option value="coral">coral</option>
-            <option value="ash">ash</option>
-            <option value="sage">sage</option>
-          </select>
-        </div>
-      </div>
-      <div class="row">
-        <div>
-          <label>STT Model</label>
-          <input type="text" id="sttModel" placeholder="whisper-1">
-        </div>
-        <div>
-          <label>TTS Model</label>
-          <input type="text" id="ttsModel" placeholder="tts-1">
-        </div>
-      </div>
-      <label>Robot Persona / System Prompt</label>
-      <textarea id="systemPrompt"></textarea>
-      <button type="submit" class="btn-primary">Save OpenAI Configuration</button>
-    </form>
-    <button type="button" id="testBtn" class="btn-secondary">Test Servos &amp; RGB LEDs</button>
-    <div id="status"></div>
-    <p><a href="/web-search" style="color:#6ee7b7">Latest web search and source links</a></p>
-  </div>
-</div>
-<script>
-async function loadCfg() {
-  try {
-    const r = await fetch('/api/config');
-    const d = await r.json();
-    document.getElementById('keyBadge').textContent = 'API Key: ' + d.maskedKey + ' | Wake Word: ' + (d.wakeWord || 'StackChan');
-    document.getElementById('wakeWord').value = d.wakeWord || 'StackChan';
-    document.getElementById('baseUrl').value = d.baseUrl || 'https://api.openai.com/v1';
-    document.getElementById('chatModel').value = d.chatModel || 'gpt-4o-mini';
-    document.getElementById('ttsVoice').value = d.ttsVoice || 'nova';
-    document.getElementById('sttModel').value = d.sttModel || 'whisper-1';
-    document.getElementById('ttsModel').value = d.ttsModel || 'tts-1';
-    document.getElementById('systemPrompt').value = d.systemPrompt || '';
-  } catch (e) {
-    document.getElementById('status').textContent = 'Failed to load config';
-  }
-}
-document.getElementById('cfgForm').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const st = document.getElementById('status');
-  st.textContent = 'Saving...';
-  const payload = {
-    wakeWord: document.getElementById('wakeWord').value.trim(),
-    apiKey: document.getElementById('apiKey').value.trim(),
-    baseUrl: document.getElementById('baseUrl').value.trim(),
-    chatModel: document.getElementById('chatModel').value,
-    ttsVoice: document.getElementById('ttsVoice').value,
-    sttModel: document.getElementById('sttModel').value.trim(),
-    ttsModel: document.getElementById('ttsModel').value.trim(),
-    systemPrompt: document.getElementById('systemPrompt').value.trim()
-  };
-  const r = await fetch('/api/config', {
-    method: 'POST',
-    headers: {'Content-Type':'application/json'},
-    body: JSON.stringify(payload)
-  });
-  const res = await r.json();
-  st.textContent = res.message || 'Saved!';
-  document.getElementById('apiKey').value = '';
-  loadCfg();
-});
-document.getElementById('testBtn').addEventListener('click', async () => {
-  const st = document.getElementById('status');
-  st.textContent = 'Testing servos and RGB LEDs on StackChan...';
-  await fetch('/api/test_hardware', {method:'POST'});
-  st.textContent = 'Servo nod + RGB LED test triggered!';
-});
-loadCfg();
-</script>
-</body>
-</html>
-)rawliteral";
-
 static esp_err_t handle_get_root(httpd_req_t* req)
 {
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    return httpd_resp_send(req, kWebPortalHtml, HTTPD_RESP_USE_STRLEN);
+    return httpd_resp_send(req, kWebPortalHtml.data(), HTTPD_RESP_USE_STRLEN);
 }
 
 static esp_err_t handle_get_web_search(httpd_req_t* req)
 {
     std::lock_guard<std::mutex> lock(_web_search_mutex);
     httpd_resp_set_type(req, "application/json");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, _last_web_search.c_str(), _last_web_search.size());
 }
 
 static esp_err_t handle_get_web_search_page(httpd_req_t* req)
 {
-    static const char page[] = R"html(<!doctype html><html lang="en"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>StackChan web search</title>
-<style>body{font:18px system-ui;max-width:700px;margin:24px auto;padding:16px;line-height:1.5}
-#answer{white-space:pre-wrap}a{overflow-wrap:anywhere}</style>
-<h1>Latest web search</h1><p>Most recent result since startup. Refresh after another search.</p>
-<div id="answer">Loading...</div><p id="sources"></p><p><a href="/">OpenAI settings</a></p>
-<script>
-fetch('/api/web-search',{cache:'no-store'}).then(r=>r.json()).then(d=>{
-  const answer=document.getElementById('answer');answer.textContent=d.ok?'':d.error;
-  if(d.ok){
-    const chars=Array.from(d.answer||'');let offset=0;
-    for(const c of (d.citations||[]).sort((a,b)=>a.start-b.start)){
-      if(!/^https?:\/\//.test(c.url)||c.start<offset||c.end>chars.length||c.end<=c.start)continue;
-      answer.append(document.createTextNode(chars.slice(offset,c.start).join('')));
-      const a=document.createElement('a');a.href=c.url;a.target='_blank';a.rel='noopener noreferrer';
-      a.textContent='['+(c.title||'Source')+']';answer.append(a);offset=c.end;
-    }
-    answer.append(document.createTextNode(chars.slice(offset).join('')));
-  }
-  if(d.ok) for(const [i,s] of (d.sources||[]).entries()) {
-    if(!/^https?:\/\//.test(s.url))continue;
-    const a=document.createElement('a');a.href=s.url;a.target='_blank';a.rel='noopener noreferrer';
-    a.textContent='['+(i+1)+'] '+(s.title||s.url);
-    document.getElementById('sources').append(a,document.createElement('br'));
-  }
-}).catch(()=>{document.getElementById('answer').textContent='Unable to load search result.'});
-</script></html>)html";
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    return httpd_resp_send(req, page, HTTPD_RESP_USE_STRLEN);
+    return httpd_resp_send(req, kWebSearchHtml, HTTPD_RESP_USE_STRLEN);
 }
 
 static esp_err_t handle_get_config(httpd_req_t* req)
 {
     auto cfg    = get_config();
     cJSON* root = cJSON_CreateObject();
-    cJSON_AddStringToObject(root, "maskedKey", mask_api_key(cfg.apiKey).c_str());
     cJSON_AddBoolToObject(root, "hasKey", has_api_key());
     cJSON_AddStringToObject(root, "wakeWord", cfg.wakeWord.c_str());
     cJSON_AddStringToObject(root, "baseUrl", cfg.baseUrl.c_str());
@@ -586,28 +415,13 @@ static esp_err_t handle_get_config(httpd_req_t* req)
     return err;
 }
 
-static esp_err_t handle_post_config(httpd_req_t* req)
+static esp_err_t handle_post_config(httpd_req_t* req, cJSON* root)
 {
-    if (req->content_len <= 0 || req->content_len > 4096) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid payload size");
-        return ESP_FAIL;
-    }
-
-    std::string body(req->content_len, '\0');
-    int received = 0;
-    while (received < static_cast<int>(req->content_len)) {
-        int ret = httpd_req_recv(req, body.data() + received, req->content_len - received);
-        if (ret <= 0) {
-            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to read body");
-            return ESP_FAIL;
-        }
-        received += ret;
-    }
-
-    cJSON* root = cJSON_Parse(body.c_str());
-    if (!root) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
-        return ESP_FAIL;
+    if (auto* url = cJSON_GetObjectItem(root, "baseUrl");
+        url && (!cJSON_IsString(url) || !tls_endpoint::valid_base_url(url->valuestring))) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, R"({"ok":false,"message":"Enter a valid HTTPS base URL."})");
     }
 
     auto cfg = get_config();
@@ -638,7 +452,6 @@ static esp_err_t handle_post_config(httpd_req_t* req)
     }
 
     set_config(cfg);
-    cJSON_Delete(root);
 
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, R"({"ok":true,"message":"OpenAI settings saved to StackChan NVS!"})",
@@ -673,69 +486,18 @@ static esp_err_t handle_post_test_hardware(httpd_req_t* req)
     return httpd_resp_send(req, R"({"ok":true})", HTTPD_RESP_USE_STRLEN);
 }
 
-bool start_web_config_server()
+esp_err_t serve_admin_request(httpd_req_t* req, std::string_view path, cJSON* payload)
 {
-    if (_http_server != nullptr) {
-        return true;
+    if (req->method == HTTP_GET) {
+        if (path == "/") return handle_get_root(req);
+        if (path == "/web-search") return handle_get_web_search_page(req);
+        if (path == "/api/web-search") return handle_get_web_search(req);
+        if (path == "/api/config") return handle_get_config(req);
+    } else if (req->method == HTTP_POST) {
+        if (path == "/api/config") return handle_post_config(req, payload);
+        if (path == "/api/test_hardware") return handle_post_test_hardware(req);
     }
-
-    httpd_config_t config   = HTTPD_DEFAULT_CONFIG();
-    config.server_port      = 80;
-    config.stack_size       = 8192;
-    config.max_uri_handlers = 8;
-    config.lru_purge_enable = true;
-
-    if (httpd_start(&_http_server, &config) != ESP_OK) {
-        mclog::tagError(_tag, "Failed to start OpenAI web config server");
-        _http_server = nullptr;
-        return false;
-    }
-
-    static const httpd_uri_t uri_root = {
-        .uri = "/", .method = HTTP_GET, .handler = handle_get_root, .user_ctx = nullptr};
-    static const httpd_uri_t uri_get_cfg = {
-        .uri = "/api/config", .method = HTTP_GET, .handler = handle_get_config, .user_ctx = nullptr};
-    static const httpd_uri_t uri_search = {
-        .uri = "/api/web-search", .method = HTTP_GET, .handler = handle_get_web_search, .user_ctx = nullptr};
-    static const httpd_uri_t uri_search_page = {
-        .uri = "/web-search", .method = HTTP_GET, .handler = handle_get_web_search_page, .user_ctx = nullptr};
-    static const httpd_uri_t uri_post_cfg = {
-        .uri = "/api/config", .method = HTTP_POST, .handler = handle_post_config, .user_ctx = nullptr};
-    static const httpd_uri_t uri_post_test = {
-        .uri = "/api/test_hardware", .method = HTTP_POST, .handler = handle_post_test_hardware, .user_ctx = nullptr};
-
-    httpd_register_uri_handler(_http_server, &uri_root);
-    httpd_register_uri_handler(_http_server, &uri_search);
-    httpd_register_uri_handler(_http_server, &uri_search_page);
-    httpd_register_uri_handler(_http_server, &uri_get_cfg);
-    httpd_register_uri_handler(_http_server, &uri_post_cfg);
-    httpd_register_uri_handler(_http_server, &uri_post_test);
-
-    mclog::tagInfo(_tag, "OpenAI web config server started at {}", get_web_config_url());
-    return true;
-}
-
-void stop_web_config_server()
-{
-    if (_http_server != nullptr) {
-        httpd_stop(_http_server);
-        _http_server = nullptr;
-        mclog::tagInfo(_tag, "OpenAI web config server stopped");
-    }
-}
-
-bool is_web_config_server_running()
-{
-    return _http_server != nullptr;
-}
-
-std::string get_web_config_url()
-{
-    auto ip = WifiManager::GetInstance().GetIpAddress();
-    if (ip.empty()) {
-        return "http://stackchan.local/";
-    }
-    return "http://" + ip + "/";
+    return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "Not found");
 }
 
 }  // namespace hal_openai

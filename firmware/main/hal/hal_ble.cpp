@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hal.h"
-#include "hal_openai.h"
 #include "utils/bleprph/bleprph.h"
 #include "utils/secret_logic/secret_logic.h"
 #include <ArduinoJson.hpp>
@@ -415,61 +414,11 @@ private:
         } else if (doc["cmd"] == "handshake") {
             std::string data = doc["data"].as<std::string>();
             handle_handshake(data);
-        } else if (doc["cmd"] == "setOpenAI") {
-            handle_set_openai(doc["data"]);
-        } else if (doc["cmd"] == "getOpenAI") {
-            handle_get_openai();
+        } else if (doc["cmd"] == "setOpenAI" || doc["cmd"] == "getOpenAI") {
+            // BLE provisioning must not expose settings or redirect the stored
+            // API key to a different endpoint outside the protected portal.
+            notify_state(11, "useHttpsAdminPortal");
         }
-    }
-
-    void handle_set_openai(ArduinoJson::JsonObject data)
-    {
-        auto cfg = hal_openai::get_config();
-        if (data["apiKey"].is<const char*>()) {
-            cfg.apiKey = data["apiKey"].as<std::string>();
-        }
-        if (data["baseUrl"].is<const char*>()) {
-            cfg.baseUrl = data["baseUrl"].as<std::string>();
-        }
-        if (data["model"].is<const char*>()) {
-            cfg.chatModel = data["model"].as<std::string>();
-        }
-        if (data["voice"].is<const char*>()) {
-            cfg.ttsVoice = data["voice"].as<std::string>();
-        }
-        if (data["sttModel"].is<const char*>()) {
-            cfg.sttModel = data["sttModel"].as<std::string>();
-        }
-        if (data["ttsModel"].is<const char*>()) {
-            cfg.ttsModel = data["ttsModel"].as<std::string>();
-        }
-        if (data["systemPrompt"].is<const char*>()) {
-            cfg.systemPrompt = data["systemPrompt"].as<std::string>();
-        }
-        if (data["wakeWord"].is<const char*>()) {
-            cfg.wakeWord = data["wakeWord"].as<std::string>();
-            hal_openai::set_wake_word(cfg.wakeWord);
-        }
-        hal_openai::set_config(cfg);
-        notify_state(10, "openaiConfigured");
-    }
-
-    void handle_get_openai()
-    {
-        auto cfg = hal_openai::get_config();
-        ArduinoJson::JsonDocument doc;
-        doc["cmd"]                  = "notifyOpenAI";
-        doc["data"]["maskedKey"]    = hal_openai::mask_api_key(cfg.apiKey);
-        doc["data"]["hasKey"]       = hal_openai::has_api_key();
-        doc["data"]["baseUrl"]      = cfg.baseUrl;
-        doc["data"]["model"]        = cfg.chatModel;
-        doc["data"]["voice"]        = cfg.ttsVoice;
-        doc["data"]["wakeWord"]     = cfg.wakeWord;
-        doc["data"]["webConfigUrl"] = hal_openai::get_web_config_url();
-        std::string json_str;
-        ArduinoJson::serializeJson(doc, json_str);
-        _sendFragmentedNotify(stackchan_ble_notify_config, json_str.c_str(), static_cast<uint16_t>(json_str.length()),
-                              "OpenAI notify");
     }
 
     void handle_get_wifi_status()

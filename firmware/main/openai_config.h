@@ -25,14 +25,12 @@
  *
  * 2. ON-DEVICE WEB PORTAL (No reflash needed):
  *    On StackChan's screen, open `SETUP -> Agent.ai -> OpenAI API`.
- *    Scan the QR code with your iPhone / open `http://<stackchan-ip>/` in
- *    any browser on the same Wi-Fi network, and paste your OpenAI API key.
+ *    Scan the QR code with your iPhone / open `https://<stackchan-ip>/` in
+ *    a browser on the same Wi-Fi. Set the admin password and sign in.
  *    You can also pick your preferred OpenAI voice and model directly on
  *    the touchscreen.
  *
- * 3. BLUETOOTH (BLE Config Characteristic e2e5e5e3-1234-5678-1234-56789abcdef0):
- *    Send JSON:
- *    {"cmd":"setOpenAI","data":{"apiKey":"sk-...","model":"gpt-4o-mini","voice":"nova"}}
+ * 3. MICROSD: See the backup and restore instructions in firmware/README.md.
  * ============================================================================
  */
 

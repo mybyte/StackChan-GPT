@@ -30,20 +30,43 @@ Modified M5Stack **StackChan** firmware (`ESP32-S3` / `M5Stack CoreS3`) that rep
 4. **Launcher and network services**
    - The source build includes Agent.ai and SETUP. **SETUP → Apps → App visibility** controls the Agent.ai icon independently of automatic startup. SETUP is always available.
    - Agent.ai keeps the animated face, camera and [voice-controlled music dance](#beat-synced-music-dance-v189). The separate Bluetooth choreography app and ESP-NOW remote have been removed.
+   - Bluetooth remains available for Wi-Fi provisioning. Use the HTTPS portal to administer OpenAI settings.
    - Account features require an HTTPS backend configured through `CONFIG_STACKCHAN_SERVER_URL`. The default setting leaves this backend disabled.
    - These TLS settings govern application traffic over IP. DNS, SNTP and Bluetooth use separate protocols.
 
 ---
 
-## Connecting Your OpenAI API Key (3 Explicit Methods)
+## HTTPS and admin access
 
-### Method 1: On-Device Touchscreen + Local Web Portal (No Reflash Required)
-1. Connect StackChan to 2.4 GHz Wi-Fi (via the **StackChan World** iOS app over Bluetooth in `SETUP -> Wi-Fi -> Change Wi-Fi`, or via `main/openai_config.h`).
-2. On StackChan's touchscreen, swipe to **`SETUP`** -> **`Agent.ai`** -> **`OpenAI API`**.
-3. StackChan starts a local web server and displays a **QR Code** and URL (`http://<stackchan-ip>/`).
-4. Scan the QR code with your iPhone or open `http://<stackchan-ip>/` in any browser on the same Wi-Fi network.
-5. Paste your OpenAI API key (`sk-...`), choose your Chat Model (`gpt-4o-mini`, `gpt-4o`, etc.) and TTS Voice (`nova`, `alloy`, `shimmer`, `echo`, `fable`, `onyx`, `coral`, `ash`, `sage`), and click **Save OpenAI Configuration**.
-   - You can also tap **Voice** and **Model** directly on StackChan's touchscreen in `SETUP -> Agent.ai -> OpenAI API`, or click **Test Servos & RGB LEDs** in the web portal to verify hardware motion and lighting immediately.
+When Agent.ai or its setup screen starts the portal with Wi-Fi connected, StackChan loads the HTTPS identity from NVS. If no identity exists, it generates a device-specific P-256 key and self-signed certificate.
+
+The salted PBKDF2-HMAC-SHA256 admin password verifier stays in NVS only. After an NVS erase, set a new admin password.
+
+Port 80 only returns an [HTTP 308 redirect](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/308) to HTTPS on port 443 for all supported methods. **Start directly with HTTPS for credentials and API requests.** A redirect preserves the method and body, but the first HTTP request has already crossed the network in cleartext.
+
+### Method 1: Configure OpenAI in the portal
+
+1. Connect to 2.4 GHz Wi-Fi. You can use StackChan World under **SETUP → Wi-Fi → Change Wi-Fi**.
+2. Open **SETUP → Agent.ai → OpenAI API**. Scan the QR code or open `https://<stackchan-ip>/` on the same network. You can also use `https://stackchan.local/` if your network resolves that name.
+3. Browsers will initially warn about the self-signed certificate. Scroll down on the device and compare the SHA-256 fingerprint with the browser's certificate details before trusting it. Stop if they differ. The certificate covers `stackchan.local` and the initial IP. A DHCP reservation keeps the IP stable.
+4. On first use, enter the eight-digit code shown while this screen is open and choose a password of 12–128 UTF-8 bytes. Closing the screen invalidates the code. Without a password, only the setup page and setup action are available.
+5. Sign in on later visits. Paste the API key, choose your models and voice, and select **Save OpenAI Configuration**. The hardware test and most recent search result also require sign-in.
+6. Use **Change admin password** with the current password, or **Sign out** to end access. Only one session is active. It expires after 30 minutes and is replaced on login or password change. Five failed attempts pause authentication for one minute.
+
+API clients must use the verified HTTPS connection and keep the secure session cookie from `POST /api/login` (JSON field `password`). Every POST requires `Content-Type: application/json` and `X-StackChan: 1`. Send an empty JSON object for `/api/logout` or `/api/test_hardware`.
+
+### Private CAs for custom OpenAI endpoints
+
+HTTPS and WSS verify the server's certificate chain, host name and validity dates. A previously saved HTTP URL will fail until you replace it with an HTTPS address. Use a DNS name or IPv4 address with an optional port and path. Check the device clock if verification fails after boot.
+
+For a private CA, put its **public root certificate** in `firmware/certs/local-ca.pem`. Keep the signing key offline. Add the following to `firmware/sdkconfig.defaults.local` before building.
+
+```ini
+CONFIG_MBEDTLS_CUSTOM_CERTIFICATE_BUNDLE=y
+CONFIG_MBEDTLS_CUSTOM_CERTIFICATE_BUNDLE_PATH="certs/local-ca.pem"
+```
+
+This extends the [ESP-IDF trust bundle](https://docs.espressif.com/projects/esp-idf/en/latest/esp32s3/api-reference/protocols/esp_crt_bundle.html) for **all** clients using it, including OTA. Only add roots you trust for those services. Changing the bundle requires rebuilding and flashing. The portal certificate is independent and requires no files.
 
 ### Method 2: Compile-Time Configuration (`main/openai_config.h`)
 Edit `firmware/main/openai_config.h` before building:
@@ -58,21 +81,7 @@ Edit `firmware/main/openai_config.h` before building:
 #define OPENAI_WIFI_PASSWORD_DEFAULT "Your_WiFi_Password"
 ```
 
-### Method 3: Bluetooth Low Energy (BLE)
-Write a JSON command to BLE Characteristic `e2e5e5e3-1234-5678-1234-56789abcdef0`:
-```json
-{
-  "cmd": "setOpenAI",
-  "data": {
-    "apiKey": "sk-proj-YOUR_OPENAI_API_KEY",
-    "model": "gpt-4o-mini",
-    "voice": "nova",
-    "baseUrl": "https://api.openai.com/v1"
-  }
-}
-```
-
-### Method 4: microSD backup / restore (survives full `0x0` flash)
+### Method 3: microSD backup / restore (survives full `0x0` flash)
 On every save of Wi-Fi or OpenAI settings, firmware writes `/sdcard/stackchan_config.json` when a card is mounted (GPIO35 is remuxed safely around LCD D/C for the session). You can also drop a one-line key in `/sdcard/openai_key.txt` or `/sdcard/api_key.txt`.
 
 On boot (`hal_openai::apply_boot_defaults` → `restore_from_sd_card`):
@@ -94,6 +103,9 @@ python3 ./fetch_repos.py
 ```
 
 ### 2. Activate ESP-IDF v6.1 & Build
+
+For an existing checkout, preserve your local configuration and migrate any overrides to `sdkconfig.defaults.local`. A previously generated `sdkconfig` takes precedence over defaults. Move the old file aside before configuring a fresh build, or update its settings in menuconfig. The build rejects insecure TLS options, missing certificate checks, HTTP provisioning and UDP audio debugging.
+
 ```bash
 source ~/esp-idf/export.sh
 idf.py build
@@ -124,7 +136,7 @@ source links in RAM. Open `SETUP -> GPT-Live -> OpenAI API`, scan the QR code, t
 **Latest web search and source links**. This page is on your local network and is cleared
 on restart. It is not a remotely accessible browsing service.
 
-For host tests after dependencies have been downloaded:
+For host tests after dependencies have been downloaded, use the commands below. Add `-DMBEDTLS_SOURCE_DIR=/path/to/mbedtls-4.1.1` to the configure command with an extracted Mbed TLS release archive to include certificate, password and session tests.
 
 ```bash
 cmake -S tests -B build-host -DCJSON_DIR="$PWD/managed_components/espressif__cjson/cJSON"

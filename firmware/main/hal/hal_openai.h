@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #pragma once
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -45,6 +46,9 @@ bool start_web_config_server();
 void stop_web_config_server();
 bool is_web_config_server_running();
 std::string get_web_config_url();
+std::string web_certificate_fingerprint();
+uint32_t web_setup_code();
+void show_web_setup_code(bool visible);
 void set_last_web_search(const std::string& result);
 
 }  // namespace hal_openai

@@ -3,7 +3,7 @@
 #
 # Alternatively, you can configure your OpenAI API key at runtime without
 # reflashing via `SETUP -> Agent.ai -> OpenAI API` (QR Code / Web Portal)
-# or via Bluetooth (BLE Config Characteristic).
+# over HTTPS.
 
 # Add your own trusted root(s) to the public ESP-IDF bundle at build time.
 # Use a public CA certificate only. Keep the CA private key off the device.
