@@ -459,6 +459,7 @@ function(build_default_assets_bin)
         COMMAND python ${XIAOZHI_MAIN_DIR}/../scripts/build_default_assets.py ${BUILD_ARGS}
         DEPENDS
             ${SDKCONFIG}
+            "${DEFAULT_ASSETS_EXTRA_FILES}"
             ${XIAOZHI_MAIN_DIR}/../scripts/build_default_assets.py
         COMMENT "Building default assets.bin based on configuration"
         VERBATIM
