@@ -220,52 +220,7 @@ private:
     std::string _buffer;
 };
 
-static BleFragmentAssembler _motion_assembler;
-static BleFragmentAssembler _avatar_assembler;
 static BleFragmentAssembler _config_assembler;
-static BleFragmentAssembler _rgb_assembler;
-static std::string _motion_payload_cache;
-static std::string _avatar_payload_cache;
-static std::string _config_payload_cache;
-static std::string _rgb_payload_cache;
-
-static const char* _cachePayload(std::string& cache, const std::string& payload)
-{
-    cache = payload;
-    return cache.c_str();
-}
-
-static int _handle_ble_motion_write(const char* json_data, uint16_t len, uint16_t conn_handle)
-{
-    std::string payload;
-    uint16_t payload_len = len;
-    (void)conn_handle;
-    _recordIncomingWritePayload(len);
-    if (!_motion_assembler.consume(json_data, len, payload, payload_len)) {
-        return 0;
-    }
-    if (payload_len == 0) {
-        return 0;
-    }
-    GetHAL().onBleMotionData.emit(_cachePayload(_motion_payload_cache, payload));
-    return 0;
-}
-
-static int _handle_ble_avatar_write(const char* json_data, uint16_t len, uint16_t conn_handle)
-{
-    std::string payload;
-    uint16_t payload_len = len;
-    (void)conn_handle;
-    _recordIncomingWritePayload(len);
-    if (!_avatar_assembler.consume(json_data, len, payload, payload_len)) {
-        return 0;
-    }
-    if (payload_len == 0) {
-        return 0;
-    }
-    GetHAL().onBleAvatarData.emit(_cachePayload(_avatar_payload_cache, payload));
-    return 0;
-}
 
 static int _handle_ble_config_write(const char* json_data, uint16_t len, uint16_t conn_handle)
 {
@@ -279,23 +234,7 @@ static int _handle_ble_config_write(const char* json_data, uint16_t len, uint16_
     if (payload_len == 0) {
         return 0;
     }
-    GetHAL().onBleConfigData.emit(_cachePayload(_config_payload_cache, payload));
-    return 0;
-}
-
-static int _handle_ble_rgb_write(const char* json_data, uint16_t len, uint16_t conn_handle)
-{
-    std::string payload;
-    uint16_t payload_len = len;
-    (void)conn_handle;
-    _recordIncomingWritePayload(len);
-    if (!_rgb_assembler.consume(json_data, len, payload, payload_len)) {
-        return 0;
-    }
-    if (payload_len == 0) {
-        return 0;
-    }
-    GetHAL().onBleRgbData.emit(_cachePayload(_rgb_payload_cache, payload));
+    GetHAL().onBleConfigData.emit(payload.c_str());
     return 0;
 }
 
@@ -305,31 +244,23 @@ static uint8_t _handle_ble_battery_read(void)
     return 96;
 }
 
-void Hal::ble_init(bool useAltUuid)
+void Hal::ble_init()
 {
     mclog::tagInfo(_tag, "init");
 
     static stackchan_ble_callbacks_t ble_callbacks = {
-        .motion_cb       = _handle_ble_motion_write,
-        .avatar_cb       = _handle_ble_avatar_write,
         .config_cb       = _handle_ble_config_write,
-        .rgb_cb          = _handle_ble_rgb_write,
         .battery_read_cb = _handle_ble_battery_read,
     };
     stackchan_ble_register_callbacks(&ble_callbacks);
 
-    ble_prph_init(useAltUuid);
+    // Keep the provisioning service UUID expected by StackChan World.
+    ble_prph_init(true);
 
     uint8_t mac[6];
     esp_read_mac(mac, ESP_MAC_EFUSE_FACTORY);
     mclog::tagInfo(_tag, "init done, factory mac: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", mac[0], mac[1], mac[2],
                    mac[3], mac[4], mac[5]);
-}
-
-void Hal::startBleServer()
-{
-    mclog::tagInfo(_tag, "start ble server");
-    ble_init(false);
 }
 
 bool Hal::isBleConnected()
@@ -672,7 +603,7 @@ void Hal::startAppConfigServer()
     _app_config_server_started = true;
     mclog::tagInfo(_tag, "start app config server");
 
-    ble_init(true);
+    ble_init();
 
     mooncake::GetMooncake().extensionManager()->createAbility(std::make_unique<AppConfigServerWorker>());
 }

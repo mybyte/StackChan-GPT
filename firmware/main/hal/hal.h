@@ -13,32 +13,14 @@
 #include <uitk/short_namespace.hpp>
 #include <smooth_lvgl.hpp>
 #include <array>
-#include <lvgl_image.h>
 #include <string_view>
+#include <vector>
 
 /**
  * @brief
  *
  */
 enum class HeadPetGesture { None, Press, Release, SwipeForward, SwipeBackward };
-
-/**
- * @brief
- *
- */
-enum class WsSignalSource {
-    Local = 0,
-    Remote,
-};
-
-/**
- * @brief
- *
- */
-struct WsTextMessage_t {
-    std::string name;
-    std::string content;
-};
 
 /**
  * @brief
@@ -61,16 +43,6 @@ enum class AppConfigEvent {
     TryWifiConnect,
     WifiConnectFailed,
     WifiConnected,
-};
-
-/**
- * @brief
- *
- */
-enum class CommonLogLevel {
-    Info = 0,
-    Warning,
-    Error,
 };
 
 /**
@@ -216,13 +188,9 @@ public:
     void setXiaozhiConfig(XiaozhiConfig_t config);
 
     /* ----------------------------------- BLE ---------------------------------- */
-    uitk::Signal<const char*> onBleMotionData;
-    uitk::Signal<const char*> onBleAvatarData;
     uitk::Signal<const char*> onBleConfigData;
-    uitk::Signal<const char*> onBleRgbData;
     uitk::Signal<AppConfigEvent> onAppConfigEvent;
 
-    void startBleServer();
     bool isBleConnected();
     void startAppConfigServer();
     void connectWifiDirect(std::string_view ssid, std::string_view password);
@@ -240,20 +208,6 @@ public:
 
     /* ---------------------------------- Power --------------------------------- */
     void setServoPowerEnabled(bool enabled);
-
-    /* -------------------------------- Websocket ------------------------------- */
-    uitk::Signal<std::string_view> onWsMotionData;
-    uitk::Signal<std::string_view> onWsAvatarData;
-    uitk::Signal<std::string> onWsCallRequest;
-    uitk::Signal<bool> onWsCallResponse;
-    uitk::Signal<WsSignalSource> onWsCallEnd;
-    uitk::Signal<const WsTextMessage_t&> onWsTextMessage;
-    uitk::Signal<bool> onWsVideoModeChange;
-    uitk::Signal<std::shared_ptr<LvglImage>> onWsVideoFrame;
-    uitk::Signal<std::string_view> onWsDanceData;
-    uitk::Signal<CommonLogLevel, std::string_view> onWsLog;
-
-    void startWebSocketAvatarService(std::function<void(std::string_view)> onStartLog);
 
     /* ----------------------------------- IMU ---------------------------------- */
     uitk::Signal<ImuMotionEvent> onImuMotionEvent;
@@ -311,7 +265,7 @@ private:
     void xiaozhi_board_init();
     void lvgl_init();
     void xiaozhi_mcp_init();
-    void ble_init(bool useAltUuid);
+    void ble_init();
     void servo_init();
     void head_touch_init();
     void io_expander_init();
