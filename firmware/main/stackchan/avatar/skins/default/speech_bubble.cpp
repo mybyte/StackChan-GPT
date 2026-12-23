@@ -72,15 +72,31 @@ DefaultSpeechBubble::~DefaultSpeechBubble()
 
 void DefaultSpeechBubble::setSpeech(std::string_view text)
 {
-    if (text.empty()) {
+    // Circular scrolling still honors explicit line breaks. Centering several
+    // lines in this one-line bubble can leave only the gap between paragraphs.
+    std::string line;
+    line.reserve(text.size());
+    bool space = false;
+    for (char ch : text) {
+        if (static_cast<unsigned char>(ch) <= ' ') {
+            space = !line.empty();
+            continue;
+        }
+        if (space) {
+            line.push_back(' ');
+            space = false;
+        }
+        line.push_back(ch);
+    }
+    if (line.empty()) {
         clearSpeech();
         return;
     }
 
-    _text->setText(text);
+    _text->setText(line);
 
     lv_point_t text_size;
-    lv_text_get_size(&text_size, text.data(), _text->getTextFont(), 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    lv_text_get_size(&text_size, line.c_str(), _text->getTextFont(), 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
 
     int bubble_width = min(text_size.x + _text_mx * 2, _bubble_max_width);
     bubble_width     = max(bubble_width, _bubble_min_width);

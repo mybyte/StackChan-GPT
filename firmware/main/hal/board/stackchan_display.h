@@ -18,7 +18,8 @@ private:
     int idle_motion_modifier_id_        = -1;
     int idle_expression_modifier_id_    = -1;
     int blink_modifier_id_              = -1;
-    bool is_sleeping_                   = false;
+    enum class Placeholder { None, Thinking, Sleeping };
+    Placeholder placeholder_           = Placeholder::None;
     uint8_t idle_motion_level_          = 2;
 
     lv_obj_t* preview_image_                         = nullptr;

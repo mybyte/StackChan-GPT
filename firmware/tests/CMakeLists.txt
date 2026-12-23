@@ -4,6 +4,24 @@ project(stackchan_firmware_tests LANGUAGES C CXX)
 
 enable_testing()
 
+# For a headless display test, configure with -DLVGL_SOURCE_DIR="$PWD/managed_components/lvgl__lvgl".
+set(LVGL_SOURCE_DIR "" CACHE PATH "LVGL 9.5 source directory for the speech bubble test")
+if(LVGL_SOURCE_DIR)
+    set(CONFIG_LV_BUILD_DEMOS OFF CACHE BOOL "")
+    set(CONFIG_LV_BUILD_EXAMPLES OFF CACHE BOOL "")
+    set(CONFIG_LV_USE_THORVG_INTERNAL OFF CACHE BOOL "")
+    add_subdirectory("${LVGL_SOURCE_DIR}" lvgl EXCLUDE_FROM_ALL)
+    add_executable(speech_bubble_test speech_bubble_test.cpp
+        ../main/stackchan/avatar/skins/default/speech_bubble.cpp
+        ../main/stackchan/avatar/skins/default/assets/default_bubble_arrow.c)
+    target_include_directories(speech_bubble_test PRIVATE ../main
+        ../components/smooth_ui_toolkit/src ../components/smooth_ui_toolkit/src/lvgl)
+    target_compile_features(speech_bubble_test PRIVATE cxx_std_17)
+    target_link_libraries(speech_bubble_test PRIVATE lvgl::lvgl)
+    add_test(NAME speech_bubble_test COMMAND speech_bubble_test)
+    set_tests_properties(speech_bubble_test PROPERTIES TIMEOUT 15)
+endif()
+
 add_executable(prompt_store_test prompt_store_test.cpp ../main/hal/prompt_store.cpp)
 target_include_directories(prompt_store_test PRIVATE ../main)
 target_compile_features(prompt_store_test PRIVATE cxx_std_17)

@@ -369,7 +369,7 @@ void StackChanAvatarDisplay::SetEmotion(const char* emotion)
     } else if (strcmp(emotion, "sleepy") == 0) {
         avatar.setEmotion(Emotion::Sleepy);
         avatar.setSpeech("Zzz…");
-        is_sleeping_ = true;
+        placeholder_ = Placeholder::Sleeping;
 
         // Stop idle motion
         ESP_LOGW(TAG, "Stop idle motion");
@@ -412,11 +412,17 @@ void StackChanAvatarDisplay::SetChatMessage(const char* role, const char* conten
 
     DisplayLockGuard lock(this);
 
-    if (strcmp(role, "system") == 0) {
-        stackchan.avatar().setSpeech(content);
-    } else if (strcmp(role, "assistant") == 0) {
-        stackchan.avatar().setSpeech(content);
+    if (strcmp(role, "thinking") == 0) {
+        if (!*content && placeholder_ != Placeholder::Thinking) {
+            return;  // A reply or alert already replaced the placeholder.
+        }
+        placeholder_ = *content ? Placeholder::Thinking : Placeholder::None;
+    } else if (strcmp(role, "system") == 0 || strcmp(role, "assistant") == 0) {
+        placeholder_ = Placeholder::None;
+    } else {
+        return;
     }
+    stackchan.avatar().setSpeech(content);
 }
 
 void StackChanAvatarDisplay::ClearChatMessages()
@@ -428,6 +434,7 @@ void StackChanAvatarDisplay::ClearChatMessages()
 
     DisplayLockGuard lock(this);
 
+    placeholder_ = Placeholder::None;
     stackchan.avatar().clearSpeech();
 
     ESP_LOGI(TAG, "Chat messages cleared");
@@ -514,6 +521,13 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
     bool is_idle      = false;
     bool is_listening = false;
 
+    // Audio and the first caption can arrive in either order. A delayed
+    // SPEAKING status must never erase a caption that's already on screen.
+    if (placeholder_ != Placeholder::None) {
+        avatar.clearSpeech();
+        placeholder_ = Placeholder::None;
+    }
+
     if (strcmp(status, Lang::Strings::LISTENING) == 0) {
         if (speaking_modifier_id_ >= 0) {
             stackchan.removeModifier(speaking_modifier_id_);
@@ -598,11 +612,6 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
         // }
 
         _is_xiaozhi_idle = false;
-    }
-
-    // Clear sleep state
-    if (is_sleeping_) {
-        avatar.setSpeech("");
     }
 }
 

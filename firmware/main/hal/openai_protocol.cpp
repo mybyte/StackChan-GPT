@@ -927,7 +927,7 @@ void OpenaiProtocol::ProcessUtterance(std::vector<int16_t>&& pcm)
             auto* display = Board::GetInstance().GetDisplay();
             if (display) {
                 display->SetEmotion("doubtful");
-                display->SetChatMessage("system", "Thinking...");
+                display->SetChatMessage("thinking", "Thinking...");
             }
         });
     }
@@ -966,6 +966,12 @@ void OpenaiProtocol::ProcessUtterance(std::vector<int16_t>&& pcm)
     pcm.shrink_to_fit();
 
     auto resume_listening = [this]() {
+        // Empty recognition resumes capture without a LISTENING state change.
+        Application::GetInstance().ScheduleResponseUpdate([]() {
+            if (auto* display = Board::GetInstance().GetDisplay()) {
+                display->SetChatMessage("thinking", "");
+            }
+        });
         StartCapture(listening_mode_.load(), true);
     };
 
