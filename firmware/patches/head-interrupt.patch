@@ -1,0 +1,184 @@
+diff --git a/main/application.cc b/main/application.cc
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -568,6 +568,9 @@
+     protocol_->OnAudioChannelClosed([this, &board]() {
+         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+         Schedule([this]() {
++            if (protocol_ && protocol_->IsAudioChannelOpened()) {
++                return;
++            }
+             auto display = Board::GetInstance().GetDisplay();
+             display->SetChatMessage("system", "");
+             SetDeviceState(kDeviceStateIdle);
+@@ -620,12 +623,12 @@
+                 return;
+             }
+             if (strcmp(state->valuestring, "start") == 0) {
+-                Schedule([this]() {
++                ScheduleResponseUpdate([this]() {
+                     aborted_ = false;
+                     SetDeviceState(kDeviceStateSpeaking);
+                 });
+             } else if (strcmp(state->valuestring, "stop") == 0) {
+-                Schedule([this]() {
++                ScheduleResponseUpdate([this]() {
+                     if (GetDeviceState() == kDeviceStateSpeaking) {
+                         if (listening_mode_ == kListeningModeManualStop) {
+                             SetDeviceState(kDeviceStateIdle);
+@@ -643,7 +646,7 @@
+                         glyphs.clear();
+                     }
+                     ESP_LOGI(TAG, "<< %s", text->valuestring);
+-                    Schedule([display, message = std::string(text->valuestring),
++                    ScheduleResponseUpdate([display, message = std::string(text->valuestring),
+                               glyphs = std::move(glyphs), bpp]() {
+                         display->AddTextGlyphs(glyphs, bpp);
+                         display->SetChatMessage("assistant", message.c_str());
+@@ -659,7 +662,7 @@
+                     glyphs.clear();
+                 }
+                 ESP_LOGI(TAG, ">> %s", text->valuestring);
+-                Schedule([display, message = std::string(text->valuestring),
++                ScheduleResponseUpdate([display, message = std::string(text->valuestring),
+                           glyphs = std::move(glyphs), bpp]() {
+                     display->AddTextGlyphs(glyphs, bpp);
+                     display->SetChatMessage("user", message.c_str());
+@@ -668,7 +671,7 @@
+         } else if (strcmp(type->valuestring, "llm") == 0) {
+             auto emotion = cJSON_GetObjectItem(root, "emotion");
+             if (cJSON_IsString(emotion)) {
+-                Schedule([display, emotion_str = std::string(emotion->valuestring)]() {
++                ScheduleResponseUpdate([display, emotion_str = std::string(emotion->valuestring)]() {
+                     display->SetEmotion(emotion_str.c_str());
+                 });
+             }
+@@ -1138,6 +1141,43 @@
+     if (protocol_) {
+         protocol_->SendAbortSpeaking(reason);
+     }
++}
++
++void Application::InterruptAndListen() {
++    Schedule([this]() {
++        const auto state = GetDeviceState();
++        if (!protocol_ || (state != kDeviceStateIdle && state != kDeviceStateListening &&
++                           state != kDeviceStateSpeaking)) {
++            return;
++        }
++
++        AbortSpeaking(kAbortReasonUserInterrupt);
++        ++response_generation_;
++        audio_service_.ResetDecoder();
++        while (audio_service_.PopPacketFromSendQueue()) {}
++        Board::GetInstance().GetDisplay()->ClearChatMessages();
++        play_popup_on_listening_ = true;
++
++        if (!protocol_->IsAudioChannelOpened()) {
++            SetDeviceState(kDeviceStateIdle);
++            SetDeviceState(kDeviceStateConnecting);
++            Schedule([this]() { ContinueOpenAudioChannel(kListeningModeAutoStop); });
++        } else {
++            SetListeningMode(kListeningModeAutoStop);
++            if (state == kDeviceStateListening) {
++                HandleStateChangedEvent();  // A transition to the same state is a no-op.
++            }
++        }
++    });
++}
++
++void Application::ScheduleResponseUpdate(std::function<void()>&& callback) {
++    const auto generation = response_generation_.load();
++    Schedule([this, generation, callback = std::move(callback)]() {
++        if (response_generation_.load() == generation) {
++            callback();
++        }
++    });
+ }
+ 
+ void Application::SetListeningMode(ListeningMode mode) {
+diff --git a/main/application.h b/main/application.h
+--- a/main/application.h
++++ b/main/application.h
+@@ -6,6 +6,7 @@
+ #include <freertos/task.h>
+ #include <esp_timer.h>
+ 
++#include <atomic>
+ #include <string>
+ #include <mutex>
+ #include <deque>
+@@ -89,6 +90,8 @@
+     void DismissAlert();
+ 
+     void AbortSpeaking(AbortReason reason);
++    void InterruptAndListen();
++    void ScheduleResponseUpdate(std::function<void()>&& callback);
+ 
+     /**
+      * Toggle chat state (event-based, thread-safe)
+@@ -148,6 +151,7 @@
+ 
+     bool has_server_time_ = false;
+     bool aborted_ = false;
++    std::atomic<uint32_t> response_generation_{0};
+     bool assets_version_checked_ = false;
+     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
+     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
+diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
+--- a/main/audio/audio_service.cc
++++ b/main/audio/audio_service.cc
+@@ -737,7 +737,8 @@
+     return true;
+ }
+ 
+-bool AudioService::PushPcmToPlaybackQueue(std::vector<int16_t>&& pcm, int sample_rate, bool wait) {
++bool AudioService::PushPcmToPlaybackQueue(std::vector<int16_t>&& pcm, int sample_rate, bool wait,
++                                         const std::atomic<bool>* cancelled) {
+     if (pcm.empty()) {
+         return true;
+     }
+@@ -776,15 +777,15 @@
+     const uint32_t generation = playback_generation_;
+     if (audio_playback_queue_.size() >= MAX_PLAYBACK_TASKS_IN_QUEUE) {
+         if (wait) {
+-            audio_queue_cv_.wait(lock, [this, generation]() {
+-                return service_stopped_.load() || generation != playback_generation_ ||
++            audio_queue_cv_.wait(lock, [this, generation, cancelled]() {
++                return (cancelled && cancelled->load()) || service_stopped_.load() || generation != playback_generation_ ||
+                        audio_playback_queue_.size() < MAX_PLAYBACK_TASKS_IN_QUEUE;
+             });
+         } else {
+             return false;
+         }
+     }
+-    if (service_stopped_.load() || generation != playback_generation_) {
++    if ((cancelled && cancelled->load()) || service_stopped_.load() || generation != playback_generation_) {
+         return false;
+     }
+     playback_drained_notified_ = false;
+diff --git a/main/audio/audio_service.h b/main/audio/audio_service.h
+--- a/main/audio/audio_service.h
++++ b/main/audio/audio_service.h
+@@ -143,7 +143,8 @@
+     void SetCallbacks(AudioServiceCallbacks& callbacks);
+ 
+     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
+-    bool PushPcmToPlaybackQueue(std::vector<int16_t>&& pcm, int sample_rate = 24000, bool wait = false);
++    bool PushPcmToPlaybackQueue(std::vector<int16_t>&& pcm, int sample_rate = 24000, bool wait = false,
++                                const std::atomic<bool>* cancelled = nullptr);
+     void NotifyStreamComplete();
+     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
+     void PlaySound(const std::string_view& sound);
+diff --git a/main/protocols/protocol.h b/main/protocols/protocol.h
+--- a/main/protocols/protocol.h
++++ b/main/protocols/protocol.h
+@@ -33,7 +33,7 @@
+     uint8_t payload[];
+ } __attribute__((packed));
+ 
+-enum AbortReason { kAbortReasonNone, kAbortReasonWakeWordDetected };
++enum AbortReason { kAbortReasonNone, kAbortReasonWakeWordDetected, kAbortReasonUserInterrupt };
+ 
+ enum ListeningMode {
+     kListeningModeAutoStop,

@@ -42,6 +42,7 @@ TouchPoint_t get_touch_point();
 bool is_xiaozhi_mode();
 void set_xiaozhi_mode(bool mode);
 void toggle_xiaozhi_chat_state();
+void interrupt_xiaozhi_and_listen();
 
 void disply_lvgl_lock();
 void disply_lvgl_unlock();

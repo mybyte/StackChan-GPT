@@ -56,9 +56,9 @@ private:
 
     std::atomic<bool> channel_opened_{false};
     std::atomic<bool> listening_{false};
-    std::atomic<bool> processing_{false};
     std::atomic<bool> abort_requested_{false};
-    ListeningMode listening_mode_ = kListeningModeAutoStop;
+    std::atomic<bool> discard_response_{false};
+    std::atomic<ListeningMode> listening_mode_{kListeningModeAutoStop};
 
     mutable std::mutex audio_mutex_;
     std::deque<std::vector<int16_t>> preroll_frames_;
@@ -89,6 +89,7 @@ private:
     std::vector<int16_t> live_pre_onset_pcm_;
 
     void WorkerLoop();
+    void StartCapture(ListeningMode mode, bool resume_turn);
     void ProcessUtterance(std::vector<int16_t>&& pcm);
     void EmitJsonString(const std::string& json_str);
     void EmitTtsState(const char* state, const char* text = nullptr);

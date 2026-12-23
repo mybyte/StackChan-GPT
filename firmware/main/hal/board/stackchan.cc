@@ -969,3 +969,8 @@ void hal_bridge::toggle_xiaozhi_chat_state()
     }
     app.ToggleChatState();
 }
+
+void hal_bridge::interrupt_xiaozhi_and_listen()
+{
+    Application::GetInstance().InterruptAndListen();
+}

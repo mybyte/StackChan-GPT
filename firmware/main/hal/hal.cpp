@@ -45,7 +45,6 @@ void Hal::init()
     head_touch_init();
     io_expander_init();
     rtc_init();
-    imu_init();
     servo_init();
     lvgl_init();
 }
