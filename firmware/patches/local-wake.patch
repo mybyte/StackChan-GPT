@@ -1,0 +1,203 @@
+diff --git a/main/application.cc b/main/application.cc
+index 4b458e7..a41b4bb 100644
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -358,11 +358,8 @@ void Application::HandleActivationDoneEvent() {
+ 
+     if (!has_error) {
+         Schedule([this]() {
+-            // Play the success sound and open an initial listening window; after silence
+-            // the device drops into wake-word standby (custom name or "Hi StackChan")
++            // Start in local standby. Wait for a wake phrase or a tap before listening.
+             audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);
+-            audio_service_.EnableVoiceProcessing(true);
+-            ToggleChatState();
+         });
+     }
+ }
+@@ -910,9 +907,6 @@ void Application::HandleWakeWordDetectedEvent() {
+ }
+ 
+ void Application::BeginWakeWordInvoke(const std::string& wake_word) {
+-    // Must run in the main task with the device in idle state
+-    audio_service_.EncodeWakeWord();
+-
+     // Always pass through the connecting state, even if the audio channel is
+     // already opened. ContinueWakeWordInvoke() rejects any other state, so
+     // skipping this transition would silently drop the wake word invocation.
+@@ -955,20 +949,9 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
+     }
+ 
+     ESP_LOGI(TAG, "Wake word detected: %s", wake_word.c_str());
+-#if CONFIG_SEND_WAKE_WORD_DATA
+-    // Encode and send the wake word data to the server
+-    while (auto packet = audio_service_.PopWakeWordPacket()) {
+-        protocol_->SendAudio(std::move(packet));
+-    }
+-    // Set the chat state to wake word detected
+-    protocol_->SendWakeWordDetected(wake_word);
+-    SetListeningMode(GetDefaultListeningMode());
+-#else
+-    // Set flag to play popup sound after state changes to listening
+-    // (PlaySound here would be cleared by ResetDecoder in EnableVoiceProcessing)
++    // The local wake phrase never enters the conversation audio queue.
+     play_popup_on_listening_ = true;
+     SetListeningMode(GetDefaultListeningMode());
+-#endif
+ }
+ 
+ void Application::HandleStateChangedEvent() {
+@@ -995,8 +978,8 @@ void Application::HandleStateChangedEvent() {
+                 display->SetEmotion(
+                     "neutral");  // Then set emotion (wechat mode checks child count)
+             }
+-            // Keep voice processing active in idle so custom wake-word name detection works alongside WakeNet
+-            audio_service_.EnableVoiceProcessing(true);
++            // Only the AFE wake path needs microphone audio while idle.
++            audio_service_.EnableVoiceProcessing(false);
+             audio_service_.EnableWakeWordDetection(true);
+             break;
+         case kDeviceStateConnecting:
+@@ -1008,8 +991,6 @@ void Application::HandleStateChangedEvent() {
+             display->SetStatus(Lang::Strings::LISTENING);
+             display->SetEmotion("neutral");
+ 
+-            // Always send start-listening: voice processing is already running in idle
+-            // for custom wake-word detection, so IsAudioProcessorRunning() can't gate this.
+             // For auto mode, wait for the playback queue to drain before enabling
+             // voice processing. This prevents audio truncation when STOP arrives
+             // late due to network jitter. Instead of blocking the main loop here,
+@@ -1052,7 +1033,9 @@ void Application::StartListeningAudio() {
+         return;
+     }
+ 
+-    // Send the start listening command
++    // A tap bypasses the detector's automatic stop. Drop pending standby
++    // audio in the AFE before the active voice path can receive frames.
++    audio_service_.EnableWakeWordDetection(false);
+     protocol_->SendStartListening(listening_mode_);
+     audio_service_.EnableVoiceProcessing(true);
+ 
+diff --git a/main/audio/engines/afe_audio_engine.cc b/main/audio/engines/afe_audio_engine.cc
+index 9af2c67..1e4991b 100644
+--- a/main/audio/engines/afe_audio_engine.cc
++++ b/main/audio/engines/afe_audio_engine.cc
+@@ -10,6 +10,9 @@
+ #include <esp_timer.h>
+ #include <esp_vadn_models.h>
+ 
++#include <hal/local_wake.h>
++#include <hal/robot_dance.h>
++
+ #include "audio_service.h"
+ #include "wake_words/custom_wake_word.h"
+ 
+@@ -80,7 +83,9 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
+         }
+     }
+ 
+-    if (multinet_model_name != nullptr) {
++    if (local_wake::active()) {
++        wake_detector_ = WakeDetector::kPersonal;
++    } else if (multinet_model_name != nullptr) {
+         wake_detector_ = WakeDetector::kMultiNet;
+         custom_wake_word_ = std::make_unique<CustomWakeWord>();
+         custom_wake_word_->OnWakeWordDetected([this](const std::string& wake_word) {
+@@ -238,9 +243,10 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
+         return false;
+     }
+ 
+-    const char* detector = wake_detector_ == WakeDetector::kWakeNet
+-                               ? "WakeNet"
+-                               : (wake_detector_ == WakeDetector::kMultiNet ? "MultiNet" : "none");
++    const char* detector = "none";
++    if (wake_detector_ == WakeDetector::kPersonal) detector = "personal";
++    if (wake_detector_ == WakeDetector::kWakeNet) detector = "WakeNet";
++    if (wake_detector_ == WakeDetector::kMultiNet) detector = "MultiNet";
+     ESP_LOGI(TAG, "Initialized FD AFE, detector: %s, NS: off, feed: %d, fetch: %d", detector,
+              afe_iface_->get_feed_chunksize(afe_data_), afe_iface_->get_fetch_chunksize(afe_data_));
+     ESP_LOGI(TAG, "After AFE create: free=%u min=%u largest=%u",
+@@ -375,6 +381,10 @@ void AfeAudioEngine::UpdateAecState() {
+ 
+ void AfeAudioEngine::ApplyAfeControls() {
+     EventBits_t bits = xEventGroupGetBits(event_group_);
++    if (wake_detector_ == WakeDetector::kPersonal) {
++        // Only this task may mutate the streaming state, including on re-arm.
++        local_wake::reset();
++    }
+     if (wake_detector_ == WakeDetector::kWakeNet) {
+         if (bits & kWakeWordEnabled) {
+             afe_iface_->enable_wakenet(afe_data_);
+@@ -443,25 +453,37 @@ void AfeAudioEngine::ProcessingTask() {
+ }
+ 
+ void AfeAudioEngine::HandleWakeWordResult(const afe_fetch_result_t* result) {
+-    if (wake_detector_ == WakeDetector::kMultiNet) {
+-        custom_wake_word_->FeedMono(result->data, result->data_size / sizeof(int16_t));
++    const size_t count = result->data_size / sizeof(int16_t);
++    if (robot_dance::is_active()) {
++        // During active listening the voice path already supplies the beat tracker.
++        if (!IsVoiceProcessingEnabled()) {
++            robot_dance::feed_pcm(result->data, count, 16000);
++        }
++        local_wake::reset();
+         return;
+     }
+-
+-#if CONFIG_SEND_WAKE_WORD_DATA
+-    wake_word_audio_cache_.Store(result->data, result->data_size / sizeof(int16_t));
+-#endif
+-    if (result->wakeup_state != WAKENET_DETECTED) {
++    if (wake_detector_ == WakeDetector::kMultiNet) {
++        custom_wake_word_->FeedMono(result->data, count);
+         return;
+     }
+-
+-    int model_index = result->wakenet_model_index - 1;
+-    if (model_index < 0 || model_index >= static_cast<int>(wake_words_.size())) {
+-        ESP_LOGE(TAG, "Invalid WakeNet model index: %d", result->wakenet_model_index);
+-        return;
++    // A first upload can arrive while the built-in detector is running.
++    // Only the AFE fetch task changes the pipeline, between complete frames.
++    if (wake_detector_ == WakeDetector::kWakeNet && local_wake::active()) {
++        afe_iface_->disable_wakenet(afe_data_);
++        wake_detector_ = WakeDetector::kPersonal;
++    }
++    if (wake_detector_ == WakeDetector::kPersonal) {
++        if (!local_wake::feed(result->data, count, last_detected_wake_word_) ||
++            !IsWakeWordDetectionEnabled()) return;
++    } else {
++        if (result->wakeup_state != WAKENET_DETECTED) return;
++        const int model_index = result->wakenet_model_index - 1;
++        if (model_index < 0 || model_index >= static_cast<int>(wake_words_.size())) {
++            ESP_LOGE(TAG, "Invalid WakeNet model index: %d", result->wakenet_model_index);
++            return;
++        }
++        last_detected_wake_word_ = wake_words_[model_index];
+     }
+-
+-    last_detected_wake_word_ = wake_words_[model_index];
+     xEventGroupClearBits(event_group_, kWakeWordEnabled);
+     // UpdateActiveState marks the AFE controls dirty; the next loop iteration
+     // of ProcessingTask disables WakeNet via ApplyAfeControls.
+diff --git a/main/audio/engines/afe_audio_engine.h b/main/audio/engines/afe_audio_engine.h
+index 789a7e6..dfd5b6a 100644
+--- a/main/audio/engines/afe_audio_engine.h
++++ b/main/audio/engines/afe_audio_engine.h
+@@ -51,6 +51,7 @@ private:
+         kNone,
+         kWakeNet,
+         kMultiNet,
++        kPersonal,
+     };
+ 
+     static constexpr EventBits_t kWakeWordEnabled = 1 << 0;
+@@ -79,7 +80,7 @@ private:
+     // Incremented whenever an active AFE session is invalidated. ProcessingTask
+     // uses it to reject a fetch result produced before a disable/re-enable cycle.
+     std::atomic<uint32_t> control_generation_{0};
+-    WakeDetector wake_detector_ = WakeDetector::kNone;
++    std::atomic<WakeDetector> wake_detector_{WakeDetector::kNone};
+ 
+     std::unique_ptr<CustomWakeWord> custom_wake_word_;
+     std::vector<std::string> wake_words_;

@@ -7,7 +7,9 @@
 #include "admin_identity_store.h"
 #include "backup_key.h"
 #include "backup_store.h"
+#include "prompt_store.h"
 #include "board/hal_bridge.h"
+#include "local_wake.h"
 #include <ssid_manager.h>
 #include <mooncake_log.h>
 #include <freertos/FreeRTOS.h>
@@ -74,18 +76,30 @@ void init_key()
     }
 }
 
-LoadResult_t load()
+LoadResult_t load(std::string_view old_prompt)
 {
     LoadResult_t result;
-    if (!key_ready) return result;
     {
         std::lock_guard<std::mutex> guard(card_mutex);
         result.cardPresent = hal_bridge::board_sd_card_session([&](const char* mount) {
-            const auto status = read_card(mount, device_key, result.backup);
-            report(status);
-            result.hasBackup = status == CardStatus::Ready || status == CardStatus::PlaintextRemaining;
+            // The wake model and prompt are independent of encrypted settings.
+            local_wake::load_from_card(mount);
+            if (key_ready) {
+                const auto status = read_card(mount, device_key, result.backup);
+                report(status);
+                result.hasBackup = status == CardStatus::Ready || status == CardStatus::PlaintextRemaining;
+            }
+            const std::string_view legacy = old_prompt.empty() ? std::string_view(result.backup.openai.legacySystemPrompt)
+                                                               : old_prompt;
+            if (!legacy.empty()) {
+                result.promptMigrated = prompt_store::migrate(mount, legacy);
+                if (!result.promptMigrated) {
+                    mclog::tagWarn(kTag, "Keeping the legacy prompt until the SD prompt can be saved");
+                }
+            }
         });
     }
+    if (!result.cardPresent) local_wake::load_from_card(nullptr);
     if (result.hasBackup && result.backup.identity) {
         auto current = std::make_unique<admin::Identity>();
         const auto state = admin::read_identity(*current);

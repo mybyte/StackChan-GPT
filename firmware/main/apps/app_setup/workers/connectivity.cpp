@@ -462,7 +462,7 @@ void WifiSetupWorker::update_state()
                 data.ta_name = std::make_unique<TextArea>(data.panel->get());
                 data.ta_name->setOneLine(true);
                 data.ta_name->setMaxLength(24);
-                data.ta_name->setPlaceholderText("Enter wake word name (e.g. Toby)");
+                data.ta_name->setPlaceholderText("Enter device name (e.g. Toby)");
                 data.ta_name->setSize(304, 34);
                 data.ta_name->align(LV_ALIGN_TOP_MID, 0, 36);
                 lv_obj_set_style_text_font(data.ta_name->get(), &lv_font_montserrat_16, LV_PART_MAIN);
@@ -474,7 +474,7 @@ void WifiSetupWorker::update_state()
                 data.label_subtitle->setWidth(308);
                 data.label_subtitle->setTextAlign(LV_TEXT_ALIGN_CENTER);
                 data.label_subtitle->align(LV_ALIGN_TOP_MID, 0, 74);
-                data.label_subtitle->setText("Say my name anytime to wake me up for AI chat!");
+                data.label_subtitle->setText("Set the wake phrase in the admin portal.");
 
                 data.keyboard = lv_keyboard_create(data.panel->get());
                 lv_obj_set_size(data.keyboard, 320, 145);

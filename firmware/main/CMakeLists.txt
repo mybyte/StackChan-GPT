@@ -1,6 +1,15 @@
 # Define xiaozhi source directory
 set(XIAOZHI_MAIN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../xiaozhi-esp32/main")
 
+# An old checkout can still compile but would ignore a personal wake model.
+if(CONFIG_IDF_TARGET_ESP32S3)
+    file(STRINGS "${XIAOZHI_MAIN_DIR}/audio/engines/afe_audio_engine.h"
+         PERSONAL_WAKE_SUPPORT REGEX "kPersonal,")
+    if(NOT PERSONAL_WAKE_SUPPORT)
+        message(FATAL_ERROR "Run python fetch_repos.py in firmware to apply the local wake patch.")
+    endif()
+endif()
+
 # HttpClient formats chunk lengths with %zx, which Newlib nano cannot handle.
 if(CONFIG_LIBC_NEWLIB_NANO_FORMAT)
     message(FATAL_ERROR
@@ -340,6 +349,22 @@ idf_component_register(SRCS ${SOURCES}
                         mooncake_log
                         smooth_ui_toolkit
                     )
+
+# Optional device-specific fallback. An uploaded wake.bin always takes priority.
+set(STACKCHAN_FALLBACK_WAKE_MODEL "" CACHE FILEPATH "Trained SCWAKE model to use if wake.bin is missing")
+if(STACKCHAN_FALLBACK_WAKE_MODEL)
+    if(NOT CONFIG_USE_AFE_WAKE_WORD)
+        message(FATAL_ERROR "The fallback model requires WakeNet with AFE.")
+    endif()
+    file(SIZE "${STACKCHAN_FALLBACK_WAKE_MODEL}" WAKE_MODEL_BYTES)
+    if(NOT WAKE_MODEL_BYTES EQUAL 74000)
+        message(FATAL_ERROR "Expected a 74000-byte SCWAKE model.")
+    endif()
+    set(WAKE_FILE "${CMAKE_CURRENT_BINARY_DIR}/stackchan_wake.bin")
+    configure_file("${STACKCHAN_FALLBACK_WAKE_MODEL}" "${WAKE_FILE}" COPYONLY)
+    target_add_binary_data(${COMPONENT_LIB} "${WAKE_FILE}" BINARY)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE STACKCHAN_HAS_FALLBACK_WAKE_MODEL=1)
+endif()
 
 # Existing sdkconfig files take precedence over sdkconfig.defaults.
 if(CONFIG_ESP_TLS_INSECURE OR CONFIG_ESP_TLS_SKIP_SERVER_CERT_VERIFY OR

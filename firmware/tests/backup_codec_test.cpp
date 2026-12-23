@@ -70,7 +70,7 @@ void round_trip(const Key& key)
     }
     check(field(ai, "base_url") == source.openai.baseUrl);
     check(field(ai, "chat_model") == source.openai.chatModel);
-    check(field(ai, "sys_prompt") == source.openai.systemPrompt);
+    check(field(ai, "sys_prompt") == source.openai.legacySystemPrompt);
     check(field(ai, "api_key").substr(0, 7) == "enc:v1:");
     check(field(tls, "certificate").substr(0, 7) == "enc:v1:");
     check(field(tls, "private_key").substr(0, 7) == "enc:v1:");

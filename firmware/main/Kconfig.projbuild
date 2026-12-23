@@ -751,10 +751,11 @@ choice WAKE_WORD_TYPE
             Support ESP32 C3、ESP32 C5 与 ESP32 C6, and (ESP32 with PSRAM)
 
     config USE_AFE_WAKE_WORD
-        bool "Wakenet model with AFE"
+        bool "WakeNet with AFE or personal wake.bin from microSD"
         depends on (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4 || IDF_TARGET_ESP32S31) && SPIRAM
         help
-            Support AEC if available, requires ESP32-S3, ESP32-P4, or ESP32-S31 and PSRAM
+            Load a personal wake model from microSD at boot, falling back to
+            the built-in WakeNet model. Requires PSRAM.
 
     config USE_CUSTOM_WAKE_WORD
         bool "Multinet model (Custom Wake Word)"
@@ -785,13 +786,6 @@ config CUSTOM_WAKE_WORD_THRESHOLD
     depends on USE_CUSTOM_WAKE_WORD
     help
         Custom Wake Word Threshold, range 1-99, the smaller the more sensitive, default 20
-
-config SEND_WAKE_WORD_DATA
-    bool "Send Wake Word Data"
-    default y
-    depends on USE_AFE_WAKE_WORD || USE_CUSTOM_WAKE_WORD
-    help
-        Send wake word data to the server as the first message of the conversation and wait for response
 
 config WAKE_WORD_DETECTION_IN_LISTENING
     bool "Enable Wake Word Detection in Listening Mode"

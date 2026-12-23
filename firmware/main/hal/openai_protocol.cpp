@@ -46,10 +46,8 @@ constexpr int kFrameDurationMs     = OPUS_FRAME_DURATION_MS;  // 60 ms
 constexpr size_t kMaxPrerollFrames = 8;                       // 480 ms pre-roll
 constexpr int kMinSpeechMs           = 180;   // Minimum speech before an utterance is eligible
 constexpr int kSilenceTimeoutMs      = 840;   // Active-listen silence hangover
-constexpr int kStandbySilenceTimeoutMs = 1140;  // Longer hangover so multi-word wake phrases finish
 constexpr int kMaxUtteranceMs        = 12000; // 12s max utterance
 constexpr int kNoSpeechTimeoutMs     = 10000; // 10s active listening window before Standby
-constexpr int kStandbyDigitalGainQ8  = 384;   // 1.5x soft gain (Q8) on Standby wake capture for Whisper
 constexpr size_t kMaxHistoryTurns  = 8;                       // 4 user + 4 assistant turns
 constexpr int kHttpTimeoutMs       = 35000;
 constexpr int kMaxToolRounds       = 3;
@@ -196,11 +194,11 @@ std::string http_chat_model(const OpenaiConfig_t& cfg)
     return cfg.chatModel;
 }
 
-std::string build_system_prompt(const OpenaiConfig_t& cfg, bool live_voice)
+bool build_system_prompt(const OpenaiConfig_t& cfg, bool live_voice, std::string& prompt, std::string& error)
 {
-    std::string prompt = cfg.systemPrompt;
+    if (!hal_openai::load_system_prompt(prompt, error)) return false;
     std::string name   = cfg.wakeWord.empty() ? std::string("StackChan") : cfg.wakeWord;
-    prompt += " Your name is " + name + "; people wake you up by calling that name (or \"StackChan\").";
+    prompt += "\nYour device name is " + name + ". Use it as your name unless your persona specifies another.";
     prompt +=
         " For news, weather, sports scores, local businesses, current events, time-sensitive facts, or requests "
         "to look online, call self__web__search with a self-contained query including relevant location and date "
@@ -212,13 +210,25 @@ std::string build_system_prompt(const OpenaiConfig_t& cfg, bool live_voice)
         prompt +=
             " You are speaking aloud in a realtime voice conversation: never say emotion tags or brackets out loud,"
             " just speak naturally and concisely."
-            " Delegate to the backend whenever the user asks you to move, look, nod, shake, dance to the music,"
+            " Delegate to the backend whenever the user asks you to move, look, nod, shake,"
             " change LED colors, take a photo, adjust volume or brightness, or use any robot hardware tool."
-            " For dancing, call self__robot__dance (duration_seconds default 45, or stop=true to end early)."
             " Also delegate when news, weather, local info, sports scores, current information or a web search"
             " is requested; the backend can use hosted web_search.";
     }
-    return prompt;
+    return true;
+}
+
+// esp-ml307 limits each outgoing frame to 65535 bytes. A long prompt plus
+// tool schemas still forms a single text message via continuation frames.
+bool send_session_message(WebSocket& ws, std::string_view message)
+{
+    if (message.empty() || message == "{}") return false;
+    while (!message.empty()) {
+        const auto count = std::min<size_t>(message.size(), 65535);
+        if (!ws.Send(message.data(), count, false, count == message.size())) return false;
+        message.remove_prefix(count);
+    }
+    return true;
 }
 
 std::string live_ws_url(const std::string& base, const std::string& model, bool force_realtime)
@@ -317,263 +327,6 @@ void wait_for_main_loop_drain()
         vSemaphoreDelete(state_ready);
     }
     // On timeout the semaphore is intentionally leaked: the scheduled callback may still give it.
-}
-
-struct NormalizedText {
-    std::string text;
-    std::vector<size_t> src_index;
-};
-
-// Lowercases ASCII letters/digits, keeps UTF-8 bytes, and collapses everything else to single spaces,
-// remembering where each normalized character came from in the original string.
-NormalizedText normalize_for_match(const std::string& in)
-{
-    NormalizedText out;
-    out.text.reserve(in.size());
-    out.src_index.reserve(in.size());
-    for (size_t i = 0; i < in.size(); ++i) {
-        unsigned char c = static_cast<unsigned char>(in[i]);
-        if (c >= 0x80 || std::isalnum(c)) {
-            out.text.push_back(static_cast<char>(c >= 0x80 ? c : std::tolower(c)));
-            out.src_index.push_back(i);
-        } else if (!out.text.empty() && out.text.back() != ' ') {
-            out.text.push_back(' ');
-            out.src_index.push_back(i);
-        }
-    }
-    while (!out.text.empty() && out.text.back() == ' ') {
-        out.text.pop_back();
-        out.src_index.pop_back();
-    }
-    return out;
-}
-
-bool is_norm_boundary(const std::string& hay, size_t pos)
-{
-    return pos == 0 || hay[pos - 1] == ' ';
-}
-
-bool is_norm_end_boundary(const std::string& hay, size_t end)
-{
-    return end == hay.size() || hay[end] == ' ';
-}
-
-// Whole-word match in already-normalized text (spaces separate tokens).
-bool find_phrase(const std::string& hay, const std::string& needle, size_t& pos_out)
-{
-    if (needle.empty()) return false;
-    size_t pos = 0;
-    while ((pos = hay.find(needle, pos)) != std::string::npos) {
-        const size_t end = pos + needle.size();
-        if (is_norm_boundary(hay, pos) && is_norm_end_boundary(hay, end)) {
-            pos_out = pos;
-            return true;
-        }
-        ++pos;
-    }
-    return false;
-}
-
-std::string compact_alnum(const std::string& in)
-{
-    std::string out;
-    out.reserve(in.size());
-    for (unsigned char c : in) {
-        if (c >= 0x80 || std::isalnum(c)) {
-            out.push_back(static_cast<char>(c >= 0x80 ? c : std::tolower(c)));
-        }
-    }
-    return out;
-}
-
-// Maps a match in compacted alnum text back onto the spaced normalized string.
-bool find_compact_phrase(const std::string& hay, const std::string& needle_compact, size_t& pos_out,
-                         size_t& len_out)
-{
-    if (needle_compact.size() < 4) return false;
-
-    std::string compact;
-    std::vector<size_t> compact_to_hay;
-    compact.reserve(hay.size());
-    compact_to_hay.reserve(hay.size());
-    for (size_t i = 0; i < hay.size(); ++i) {
-        unsigned char c = static_cast<unsigned char>(hay[i]);
-        if (c == ' ') continue;
-        compact.push_back(hay[i]);
-        compact_to_hay.push_back(i);
-    }
-    if (needle_compact.size() > compact.size()) return false;
-
-    size_t pos = 0;
-    while ((pos = compact.find(needle_compact, pos)) != std::string::npos) {
-        const size_t end = pos + needle_compact.size();
-        const bool start_ok = pos == 0 || !std::isalnum(static_cast<unsigned char>(compact[pos - 1]));
-        const bool end_ok =
-            end == compact.size() || !std::isalnum(static_cast<unsigned char>(compact[end]));
-        if (start_ok && end_ok) {
-            pos_out = compact_to_hay[pos];
-            len_out = compact_to_hay[end - 1] - pos_out + 1;
-            return true;
-        }
-        ++pos;
-    }
-    return false;
-}
-
-bool edit_distance_le1(const std::string& a, const std::string& b)
-{
-    if (a == b) return true;
-    const size_t na = a.size();
-    const size_t nb = b.size();
-    if (na == 0 || nb == 0) return false;
-    if (na > nb + 1 || nb > na + 1) return false;
-
-    if (na == nb) {
-        int diffs = 0;
-        for (size_t i = 0; i < na; ++i) {
-            if (a[i] != b[i] && ++diffs > 1) return false;
-        }
-        return diffs <= 1;
-    }
-
-    const std::string& longer  = na > nb ? a : b;
-    const std::string& shorter = na > nb ? b : a;
-    size_t i = 0;
-    size_t j = 0;
-    int skips = 0;
-    while (i < longer.size() && j < shorter.size()) {
-        if (longer[i] == shorter[j]) {
-            ++i;
-            ++j;
-        } else {
-            if (++skips > 1) return false;
-            ++i;
-        }
-    }
-    return true;
-}
-
-// Matches the custom wake word (or StackChan variants) case-insensitively and returns any command
-// spoken after it, e.g. "Hey Toby, look left" -> matched "Toby", command "look left".
-bool match_wake_word(const std::string& transcript, const std::string& wake_word, std::string& out_matched,
-                     std::string& out_command)
-{
-    const NormalizedText norm = normalize_for_match(transcript);
-    if (norm.text.empty()) return false;
-
-    const std::string custom = normalize_for_match(wake_word).text;
-    const std::string custom_compact = compact_alnum(custom);
-
-    std::vector<std::string> candidates;
-    auto add_cand = [&](const std::string& c) {
-        if (c.empty()) return;
-        if (std::find(candidates.begin(), candidates.end(), c) == candidates.end()) {
-            candidates.push_back(c);
-        }
-    };
-    add_cand(custom);
-    if (!custom_compact.empty() && custom_compact != custom) {
-        add_cand(custom_compact);
-    }
-    // Built-in name plus common Whisper mishears / "hey …" friendly spaced forms.
-    // "facetime channel" is a frequent Whisper hallucination of "StackChan".
-    for (const char* c :
-         {"stackchan", "stack chan", "stack chin", "stack shan", "stack chen", "stackchon",
-          "stack chann", "stack channel", "stacked chan", "facetime channel", "face time channel",
-          "face time chan", "hi stackchan", "hey stackchan", "ok stackchan", "okay stackchan",
-          "hey stack channel", "hey facetime channel"}) {
-        add_cand(c);
-    }
-    if (!custom.empty()) {
-        for (const char* prefix : {"hey ", "hi ", "ok ", "okay ", "hello "}) {
-            add_cand(std::string(prefix) + custom);
-            if (!custom_compact.empty()) {
-                add_cand(std::string(prefix) + custom_compact);
-            }
-        }
-    }
-
-    size_t best_pos = std::string::npos;
-    size_t best_len = 0;
-    auto consider = [&](size_t pos, size_t len) {
-        if (len == 0 || pos == std::string::npos) return;
-        if (best_pos == std::string::npos || pos < best_pos || (pos == best_pos && len > best_len)) {
-            best_pos = pos;
-            best_len = len;
-        }
-    };
-
-    for (const auto& cand : candidates) {
-        size_t pos = 0;
-        if (find_phrase(norm.text, cand, pos)) {
-            consider(pos, cand.size());
-            continue;
-        }
-        // Longer names may be glued by STT ("stackchan" vs "stack chan"); allow compact contains.
-        const std::string cand_compact = compact_alnum(cand);
-        size_t compact_len = 0;
-        if (cand_compact.size() >= 4 && find_compact_phrase(norm.text, cand_compact, pos, compact_len)) {
-            consider(pos, compact_len);
-        }
-    }
-
-    // Fuzzy single-token fallback for custom names >= 4 chars (one substitution/insertion/deletion).
-    if (best_pos == std::string::npos && custom_compact.size() >= 4) {
-        size_t token_start = 0;
-        while (token_start < norm.text.size()) {
-            while (token_start < norm.text.size() && norm.text[token_start] == ' ') ++token_start;
-            if (token_start >= norm.text.size()) break;
-            size_t token_end = token_start;
-            while (token_end < norm.text.size() && norm.text[token_end] != ' ') ++token_end;
-            const std::string token = norm.text.substr(token_start, token_end - token_start);
-            const std::string token_compact = compact_alnum(token);
-            if (edit_distance_le1(token_compact, custom_compact) ||
-                (custom_compact.size() >= 5 && token_compact.size() >= 4 &&
-                 (token_compact.find(custom_compact) != std::string::npos ||
-                  custom_compact.find(token_compact) != std::string::npos))) {
-                consider(token_start, token_end - token_start);
-                break;
-            }
-            token_start = token_end;
-        }
-    }
-
-    if (best_pos == std::string::npos) {
-        return false;
-    }
-
-    const size_t end_norm = best_pos + best_len;
-    const size_t src_beg  = norm.src_index[best_pos];
-    const size_t src_end  = norm.src_index[end_norm - 1] + 1;
-    out_matched           = transcript.substr(src_beg, src_end - src_beg);
-
-    out_command.clear();
-    if (end_norm < norm.text.size()) {
-        std::string rest = transcript.substr(norm.src_index[end_norm]);
-        size_t first     = 0;
-        while (first < rest.size()) {
-            unsigned char c = static_cast<unsigned char>(rest[first]);
-            if (c >= 0x80 || std::isalnum(c)) break;
-            ++first;
-        }
-        rest.erase(0, first);
-        int word_chars = 0;
-        for (unsigned char c : rest) {
-            if (c >= 0x80 || std::isalnum(c)) ++word_chars;
-        }
-        if (word_chars >= 2) {
-            out_command = rest;
-        }
-    }
-    return true;
-}
-
-void apply_standby_gain(std::vector<int16_t>& pcm)
-{
-    for (int16_t& s : pcm) {
-        const int32_t v = (static_cast<int32_t>(s) * kStandbyDigitalGainQ8) >> 8;
-        s = static_cast<int16_t>(std::clamp(v, static_cast<int32_t>(-32768), static_cast<int32_t>(32767)));
-    }
 }
 
 esp_http_client_handle_t create_https_post(const std::string& url, std::string& out_error,
@@ -764,7 +517,7 @@ bool OpenaiProtocol::Start()
         });
     } else {
         auto cfg = hal_openai::get_config();
-        ESP_LOGI(TAG, "OpenAI ready: model=%s (%s), voice=%s, wake word=%s", cfg.chatModel.c_str(),
+        ESP_LOGI(TAG, "OpenAI ready: model=%s (%s), voice=%s, device name=%s", cfg.chatModel.c_str(),
                  is_live_model(cfg.chatModel) ? "Live WebSocket" : "HTTPS pipeline", cfg.ttsVoice.c_str(),
                  cfg.wakeWord.c_str());
     }
@@ -800,6 +553,7 @@ void OpenaiProtocol::CloseAudioChannel(bool send_goodbye)
         std::lock_guard<std::mutex> lock(audio_mutex_);
         preroll_frames_.clear();
         utterance_pcm_.clear();
+        ready_pcm_.clear();
         speech_detected_ = false;
         speech_ms_       = 0;
         silence_ms_      = 0;
@@ -876,8 +630,7 @@ void OpenaiProtocol::SendStopListening()
         if (!utterance_pcm_.empty() && speech_ms_ >= kMinSpeechMs) {
             ready_pcm_ = std::move(utterance_pcm_);
             utterance_pcm_.clear();
-            wake_check_only_ = false;
-            has_audio        = true;
+            has_audio = true;
         }
     }
 
@@ -914,23 +667,12 @@ bool OpenaiProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet)
         return true;
     }
 
-    // In Standby the audio channel is closed; capture utterances to check for the custom wake word.
-    const bool standby_capture = !channel_opened_.load();
-    if (standby_capture) {
-        // Returning false here would make Application::Run() treat it as a protocol failure.
-        if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle || !hal_openai::has_api_key()) {
-            return true;
-        }
-    } else if (!listening_.load()) {
-        return true;
-    }
-    if (processing_.load() || packet->pcm.empty()) {
+    // The local detector handles standby. Dropping queued frames is not a protocol error.
+    if (!channel_opened_.load() || !listening_.load() || processing_.load() || packet->pcm.empty()) {
         return true;
     }
 
-    if (!standby_capture) {
-        last_incoming_time_ = std::chrono::steady_clock::now();
-    }
+    last_incoming_time_ = std::chrono::steady_clock::now();
 
     // Ignore microphone input while speaker is actively playing chimes/TTS or settling
     static int64_t s_last_playback_busy_us = 0;
@@ -947,70 +689,53 @@ bool OpenaiProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet)
     const bool afe_vad = Application::GetInstance().IsVoiceDetected();
 
     // Running ambient noise floor. CoreS3 ES7210 idle is typically ~180-400 RMS after AFE.
-    // Prior max(560, floor*1.5) rejected soft/near wake speech before Whisper ever ran.
     static int s_noise_floor_rms = 260;
-    const int floor_update_cap   = standby_capture ? 400 : 520;
-    if (!afe_vad && rms < floor_update_cap) {
+    if (!afe_vad && rms < 520) {
         s_noise_floor_rms = std::clamp((s_noise_floor_rms * 7 + rms) / 8, 60, 360);
     }
-    // Standby: low absolute floor + modest rise above noise. Active: slightly stricter.
-    const int dynamic_rms_threshold =
-        standby_capture ? std::max(160, s_noise_floor_rms + 55)
-                        : std::max(240, (s_noise_floor_rms * 5) / 4);
-    const int vad_margin   = standby_capture ? 40 : 80;
-    const bool voice_frame = (rms >= dynamic_rms_threshold) ||
-                             (afe_vad && rms >= s_noise_floor_rms + vad_margin);
-
-    static int s_log_counter = 0;
-    if (++s_log_counter >= (standby_capture ? 40 : 25)) {  // ~2.4s standby / ~1.5s active
-        s_log_counter = 0;
-        ESP_LOGI(TAG,
-                 "Mic status: rms=%d, noise_floor=%d, thr=%d, afe_vad=%d, speech_detected=%d, "
-                 "speech_ms=%d, standby=%d",
-                 rms, s_noise_floor_rms, dynamic_rms_threshold, afe_vad, speech_detected_, speech_ms_,
-                 standby_capture);
-    }
+    const int dynamic_rms_threshold = std::max(240, (s_noise_floor_rms * 5) / 4);
+    const bool voice_frame = (rms >= dynamic_rms_threshold) || (afe_vad && rms >= s_noise_floor_rms + 80);
 
     bool trigger_process = false;
     bool trigger_timeout = false;
-    const int silence_timeout = standby_capture ? kStandbySilenceTimeoutMs : kSilenceTimeoutMs;
 
     {
         std::lock_guard<std::mutex> lock(audio_mutex_);
+        if (!channel_opened_.load() || !listening_.load()) {
+            return true;
+        }
+
+        static int s_log_counter = 0;
+        if (++s_log_counter >= 25) {
+            s_log_counter = 0;
+            ESP_LOGI(TAG,
+                     "Mic status: rms=%d, noise_floor=%d, thr=%d, afe_vad=%d, speech_detected=%d, speech_ms=%d",
+                     rms, s_noise_floor_rms, dynamic_rms_threshold, afe_vad, speech_detected_, speech_ms_);
+        }
+
         if (!speech_detected_) {
             if (voice_frame) {
                 speech_detected_ = true;
                 speech_ms_       = kFrameDurationMs;
                 silence_ms_      = 0;
-                for (auto& frame : preroll_frames_) {
-                    if (standby_capture) {
-                        apply_standby_gain(frame);
-                    }
+                for (const auto& frame : preroll_frames_) {
                     utterance_pcm_.insert(utterance_pcm_.end(), frame.begin(), frame.end());
                 }
                 preroll_frames_.clear();
-                if (standby_capture) {
-                    apply_standby_gain(packet->pcm);
-                }
                 utterance_pcm_.insert(utterance_pcm_.end(), packet->pcm.begin(), packet->pcm.end());
-                ESP_LOGI(TAG, "Speech start detected (rms=%d, thr=%d, afe_vad=%d, standby=%d)", rms,
-                         dynamic_rms_threshold, afe_vad, standby_capture);
+                ESP_LOGI(TAG, "Speech start detected (rms=%d, thr=%d, afe_vad=%d)", rms,
+                         dynamic_rms_threshold, afe_vad);
             } else {
                 preroll_frames_.push_back(std::move(packet->pcm));
                 if (preroll_frames_.size() > kMaxPrerollFrames) {
                     preroll_frames_.pop_front();
                 }
-                if (!standby_capture) {
-                    listen_wait_ms_ += kFrameDurationMs;
-                    if (listening_mode_ == kListeningModeAutoStop && listen_wait_ms_ >= kNoSpeechTimeoutMs) {
-                        trigger_timeout = true;
-                    }
+                listen_wait_ms_ += kFrameDurationMs;
+                if (listening_mode_ == kListeningModeAutoStop && listen_wait_ms_ >= kNoSpeechTimeoutMs) {
+                    trigger_timeout = true;
                 }
             }
         } else {
-            if (standby_capture) {
-                apply_standby_gain(packet->pcm);
-            }
             utterance_pcm_.insert(utterance_pcm_.end(), packet->pcm.begin(), packet->pcm.end());
             if (voice_frame) {
                 speech_ms_ += kFrameDurationMs;
@@ -1020,13 +745,12 @@ bool OpenaiProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet)
             }
 
             const int total_captured_ms = speech_ms_ + silence_ms_;
-            const bool auto_stop        = standby_capture || listening_mode_ == kListeningModeAutoStop;
-            if ((auto_stop && silence_ms_ >= silence_timeout) || total_captured_ms >= kMaxUtteranceMs) {
+            const bool auto_stop        = listening_mode_ == kListeningModeAutoStop;
+            if ((auto_stop && silence_ms_ >= kSilenceTimeoutMs) || total_captured_ms >= kMaxUtteranceMs) {
                 if (speech_ms_ >= kMinSpeechMs) {
                     ready_pcm_ = std::move(utterance_pcm_);
                     utterance_pcm_.clear();
-                    wake_check_only_ = standby_capture;
-                    trigger_process  = true;
+                    trigger_process = true;
                 } else {
                     utterance_pcm_.clear();
                 }
@@ -1046,12 +770,8 @@ bool OpenaiProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet)
     }
 
     if (trigger_process) {
-        if (standby_capture) {
-            ESP_LOGI(TAG, "Standby speech captured; checking for wake word");
-        } else {
-            ESP_LOGI(TAG, "End of speech detected; sending to OpenAI");
-            listening_ = false;
-        }
+        ESP_LOGI(TAG, "End of speech detected; sending to OpenAI");
+        listening_ = false;
         xEventGroupSetBits(worker_events_, kEventProcessUtterance);
     }
 
@@ -1109,16 +829,14 @@ void OpenaiProtocol::WorkerLoop()
         }
         if (bits & kEventProcessUtterance) {
             std::vector<int16_t> pcm;
-            bool is_wake_check = false;
             {
                 std::lock_guard<std::mutex> lock(audio_mutex_);
-                pcm           = std::move(ready_pcm_);
+                pcm = std::move(ready_pcm_);
                 ready_pcm_.clear();
-                is_wake_check = wake_check_only_.exchange(false);
             }
             if (!pcm.empty()) {
                 processing_ = true;
-                ProcessUtterance(std::move(pcm), is_wake_check);
+                ProcessUtterance(std::move(pcm));
                 processing_ = false;
             }
         }
@@ -1128,12 +846,12 @@ void OpenaiProtocol::WorkerLoop()
     }
 }
 
-void OpenaiProtocol::ProcessUtterance(std::vector<int16_t>&& pcm, bool is_wake_check)
+void OpenaiProtocol::ProcessUtterance(std::vector<int16_t>&& pcm)
 {
+    if (!channel_opened_.load() || abort_requested_.load()) {
+        return;
+    }
     if (!hal_openai::has_api_key()) {
-        if (is_wake_check) {
-            return;
-        }
         std::string url = hal_openai::get_web_config_url();
         std::string msg = "Please set your OpenAI API key at " + url + " or in SETUP -> Agent.ai -> OpenAI API";
         ESP_LOGW(TAG, "%s", msg.c_str());
@@ -1148,44 +866,7 @@ void OpenaiProtocol::ProcessUtterance(std::vector<int16_t>&& pcm, bool is_wake_c
 
     std::string transcript;
     std::string error_msg;
-    bool have_transcript = false;
 
-    if (is_wake_check) {
-        if (!TranscribeWav(pcm, transcript, error_msg)) {
-            ESP_LOGW(TAG, "Standby wake-word transcription failed: %s", error_msg.c_str());
-            return;
-        }
-        std::string matched;
-        std::string command;
-        const std::string wake_word = hal_openai::get_wake_word();
-        if (!match_wake_word(transcript, wake_word, matched, command)) {
-            ESP_LOGI(TAG, "Standby speech \"%s\" did not contain wake word \"%s\"", transcript.c_str(),
-                     wake_word.c_str());
-            return;
-        }
-        if (channel_opened_.load() || Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
-            ESP_LOGI(TAG, "Wake word \"%s\" matched but device already left Standby", matched.c_str());
-            return;
-        }
-
-        set_status_leds(kListenLedR, kListenLedG, kListenLedB);
-        if (command.empty()) {
-            ESP_LOGI(TAG, "Wake word \"%s\" heard; entering active listening for %d ms", matched.c_str(),
-                     kNoSpeechTimeoutMs);
-            Application::GetInstance().WakeWordInvoke(matched);
-            return;
-        }
-
-        ESP_LOGI(TAG, "Wake word \"%s\" heard with command \"%s\"; answering immediately", matched.c_str(),
-                 command.c_str());
-        if (!OpenAudioChannel()) {
-            return;
-        }
-        transcript      = command;
-        have_transcript = true;
-    }
-
-    abort_requested_ = false;
     ThinkingLedGuard thinking_guard;
     hal_openai::set_thinking_led_active(true);
     Application::GetInstance().Schedule([]() {
@@ -1211,18 +892,16 @@ void OpenaiProtocol::ProcessUtterance(std::vector<int16_t>&& pcm, bool is_wake_c
         CloseLiveWebSocket();
     }
 
-    if (!have_transcript) {
-        ESP_LOGI(TAG, "Uploading %u PCM samples (%u bytes) to OpenAI Whisper...",
-                 static_cast<unsigned>(pcm.size()), static_cast<unsigned>(pcm.size() * 2));
-        if (!TranscribeWav(pcm, transcript, error_msg)) {
-            ESP_LOGE(TAG, "Whisper transcription failed: %s", error_msg.c_str());
-            EmitEmotion("sad");
-            EmitTtsState("start");
-            EmitTtsState("sentence_start", error_msg.c_str());
-            vTaskDelay(pdMS_TO_TICKS(2500));
-            EmitTtsState("stop");
-            return;
-        }
+    ESP_LOGI(TAG, "Uploading %u PCM samples (%u bytes) to OpenAI Whisper...",
+             static_cast<unsigned>(pcm.size()), static_cast<unsigned>(pcm.size() * 2));
+    if (!TranscribeWav(pcm, transcript, error_msg)) {
+        ESP_LOGE(TAG, "Whisper transcription failed: %s", error_msg.c_str());
+        EmitEmotion("sad");
+        EmitTtsState("start");
+        EmitTtsState("sentence_start", error_msg.c_str());
+        vTaskDelay(pdMS_TO_TICKS(2500));
+        EmitTtsState("stop");
+        return;
     }
 
     pcm.clear();
@@ -1311,7 +990,13 @@ bool OpenaiProtocol::EnsureLiveWebSocketConnected(std::string& out_error)
         out_error = "OpenAI requires a valid HTTPS base URL";
         return false;
     }
-    if (live_ws_ && live_ws_->IsConnected() && live_session_ready_.load() && live_ws_base_ == base) {
+    std::string instructions;
+    if (!build_system_prompt(cfg, true, instructions, out_error)) {
+        CloseLiveWebSocket();
+        return false;
+    }
+    if (live_ws_ && live_ws_->IsConnected() && live_session_ready_.load() && live_ws_base_ == base &&
+        live_instructions_ == instructions) {
         return true;
     }
 
@@ -1376,7 +1061,7 @@ bool OpenaiProtocol::EnsureLiveWebSocketConnected(std::string& out_error)
 
             cJSON* session = cJSON_CreateObject();
             cJSON_AddStringToObject(session, "model", "gpt-live-1");
-            cJSON_AddStringToObject(session, "instructions", build_system_prompt(cfg, true).c_str());
+            cJSON_AddItemToObject(session, "instructions", cJSON_CreateStringReference(instructions.c_str()));
 
             cJSON* audio = cJSON_CreateObject();
             cJSON* fmt   = cJSON_CreateObject();
@@ -1416,7 +1101,7 @@ bool OpenaiProtocol::EnsureLiveWebSocketConnected(std::string& out_error)
             const std::string start_str = json_to_string(start_ev);
             cJSON_Delete(start_ev);
 
-            if (!live_ws_->Send(start_str)) {
+            if (!send_session_message(*live_ws_, start_str)) {
                 out_error = "Failed to send session.start";
                 live_ws_.reset();
                 return false;
@@ -1454,7 +1139,7 @@ bool OpenaiProtocol::EnsureLiveWebSocketConnected(std::string& out_error)
         cJSON_AddStringToObject(update, "type", "session.update");
         cJSON* session = cJSON_CreateObject();
         cJSON_AddStringToObject(session, "type", "realtime");
-        cJSON_AddStringToObject(session, "instructions", build_system_prompt(cfg, true).c_str());
+        cJSON_AddItemToObject(session, "instructions", cJSON_CreateStringReference(instructions.c_str()));
         cJSON* modalities = cJSON_CreateArray();
         cJSON_AddItemToArray(modalities, cJSON_CreateString("audio"));
         cJSON_AddItemToObject(session, "output_modalities", modalities);
@@ -1491,25 +1176,37 @@ bool OpenaiProtocol::EnsureLiveWebSocketConnected(std::string& out_error)
 
         const std::string update_str = json_to_string(update);
         cJSON_Delete(update);
-        if (!live_ws_->Send(update_str)) {
+        if (!send_session_message(*live_ws_, update_str)) {
             out_error = "Failed to send session.update";
             live_ws_.reset();
             return false;
         }
 
-        xEventGroupWaitBits(worker_events_, kEventLiveStarted, pdTRUE, pdFALSE, pdMS_TO_TICKS(3000));
+        bits = xEventGroupWaitBits(worker_events_, kEventLiveStarted, pdTRUE, pdFALSE, pdMS_TO_TICKS(kLiveConnectTimeoutMs));
+        std::string update_error;
+        {
+            std::lock_guard<std::mutex> lock(live_mutex_);
+            update_error = g_live_error;
+        }
+        if (!(bits & kEventLiveStarted) || !live_ws_->IsConnected() || !update_error.empty()) {
+            out_error = update_error.empty() ? "Realtime session.updated timeout" : update_error;
+            live_ws_.reset();
+            return false;
+        }
         live_session_ready_ = true;
         ESP_LOGI(TAG, "GPT-Live session ready (realtime)");
         return true;
     };
 
     if (try_connect(false)) {
+        live_instructions_ = std::move(instructions);
         return true;
     }
     if (!live_is_realtime_api_.load()) {
         ESP_LOGW(TAG, "Primary /v1/live/sessions failed (%s); trying /v1/realtime?model=gpt-realtime-2.1",
                  out_error.c_str());
         if (try_connect(true)) {
+            live_instructions_ = std::move(instructions);
             return true;
         }
     }
@@ -1518,6 +1215,7 @@ bool OpenaiProtocol::EnsureLiveWebSocketConnected(std::string& out_error)
 
 void OpenaiProtocol::CloseLiveWebSocket()
 {
+    std::string().swap(live_instructions_);
     const bool was_ready    = live_session_ready_.exchange(false);
     live_turn_active_       = false;
     live_speaking_          = false;
@@ -2344,13 +2042,15 @@ bool OpenaiProtocol::RunChatCompletionWithTools(const std::string& user_text, st
     auto cfg                = hal_openai::get_config();
     const std::string model = http_chat_model(cfg);
 
+    std::string instructions;
+    if (!build_system_prompt(cfg, false, instructions, out_error)) return false;
     cJSON* openai_tools = BuildMcpToolsForOpenai(false);
 
     cJSON* messages = cJSON_CreateArray();
     {
         cJSON* sys = cJSON_CreateObject();
         cJSON_AddStringToObject(sys, "role", "system");
-        cJSON_AddStringToObject(sys, "content", build_system_prompt(cfg, false).c_str());
+        cJSON_AddItemToObject(sys, "content", cJSON_CreateStringReference(instructions.c_str()));
         cJSON_AddItemToArray(messages, sys);
 
         std::lock_guard<std::mutex> lock(history_mutex_);
@@ -2374,9 +2074,9 @@ bool OpenaiProtocol::RunChatCompletionWithTools(const std::string& user_text, st
         cJSON* req = cJSON_CreateObject();
         cJSON_AddStringToObject(req, "model", model.c_str());
         cJSON_AddNumberToObject(req, "max_completion_tokens", is_reasoning_chat_model(model) ? 1024 : 280);
-        cJSON_AddItemToObject(req, "messages", cJSON_Duplicate(messages, true));
+        cJSON_AddItemReferenceToObject(req, "messages", messages);
         if (cJSON_GetArraySize(openai_tools) > 0) {
-            cJSON_AddItemToObject(req, "tools", cJSON_Duplicate(openai_tools, true));
+            cJSON_AddItemReferenceToObject(req, "tools", openai_tools);
             cJSON_AddStringToObject(req, "tool_choice", round == kMaxToolRounds ? "none" : "auto");
         }
 

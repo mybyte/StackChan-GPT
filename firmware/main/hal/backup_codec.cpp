@@ -16,7 +16,7 @@ struct Field {
 constexpr Field settings[] = {
     {"base_url", &OpenaiConfig_t::baseUrl}, {"chat_model", &OpenaiConfig_t::chatModel},
     {"stt_model", &OpenaiConfig_t::sttModel}, {"tts_model", &OpenaiConfig_t::ttsModel},
-    {"tts_voice", &OpenaiConfig_t::ttsVoice}, {"sys_prompt", &OpenaiConfig_t::systemPrompt},
+    {"tts_voice", &OpenaiConfig_t::ttsVoice}, {"sys_prompt", &OpenaiConfig_t::legacySystemPrompt},
     {"wake_word", &OpenaiConfig_t::wakeWord},
 };
 

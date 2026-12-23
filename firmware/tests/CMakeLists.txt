@@ -4,6 +4,26 @@ project(stackchan_firmware_tests LANGUAGES C CXX)
 
 enable_testing()
 
+add_executable(prompt_store_test prompt_store_test.cpp ../main/hal/prompt_store.cpp)
+target_include_directories(prompt_store_test PRIVATE ../main)
+target_compile_features(prompt_store_test PRIVATE cxx_std_17)
+add_test(NAME prompt_store_test COMMAND $<TARGET_FILE:prompt_store_test>)
+
+add_executable(wake_upload_test wake_upload_test.cpp ../main/hal/local_wake.cpp ../main/hal/prompt_store.cpp
+    ../main/hal/local_wake_sd.cpp ../main/hal/local_wake_store.cpp)
+target_include_directories(wake_upload_test PRIVATE ../main wake_stubs)
+target_compile_features(wake_upload_test PRIVATE cxx_std_17)
+add_test(NAME wake_upload_test COMMAND $<TARGET_FILE:wake_upload_test>)
+
+add_executable(wake_noise_test wake_noise_test.cpp)
+target_include_directories(wake_noise_test PRIVATE ../main)
+target_compile_features(wake_noise_test PRIVATE cxx_std_17)
+add_test(NAME wake_noise_test COMMAND $<TARGET_FILE:wake_noise_test>)
+
+add_executable(wake_replay wake_replay.cpp ../main/hal/local_wake.cpp)
+target_include_directories(wake_replay PRIVATE ../main)
+target_compile_features(wake_replay PRIVATE cxx_std_17)
+
 add_executable(app_visibility_test app_visibility_test.cpp)
 target_include_directories(app_visibility_test PRIVATE ../main)
 target_compile_features(app_visibility_test PRIVATE cxx_std_17)
@@ -81,7 +101,7 @@ add_test(NAME openai_web_search_test COMMAND $<TARGET_FILE:openai_web_search_tes
 if(MBEDTLS_SOURCE_DIR)
     add_library(backup_test_support STATIC
         ../main/hal/admin_security.cpp ../main/hal/backup_cipher.cpp
-        ../main/hal/backup_codec.cpp ../main/hal/backup_store.cpp "${CJSON_DIR}/cJSON.c")
+        ../main/hal/backup_codec.cpp ../main/hal/backup_store.cpp ../main/hal/prompt_store.cpp "${CJSON_DIR}/cJSON.c")
     target_include_directories(backup_test_support PUBLIC ../main "${CJSON_DIR}")
     target_compile_features(backup_test_support PUBLIC cxx_std_17)
     target_link_libraries(backup_test_support PUBLIC mbedx509 tfpsacrypto)

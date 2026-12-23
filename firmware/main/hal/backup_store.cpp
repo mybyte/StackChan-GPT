@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "backup_store.h"
+#include "prompt_store.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -133,6 +134,9 @@ CardStatus save_card(const char* mount, const Key& key, const Backup_t& snapshot
     Backup_t previous;
     const auto status = inspect(mount, key, previous, false);
     if (status == CardStatus::Error || same_settings(previous, snapshot)) return status;
+    // A failed migration or hot swap must not discard the only copy of a legacy prompt.
+    if (!previous.openai.legacySystemPrompt.empty() && snapshot.openai.legacySystemPrompt.empty() &&
+        prompt_store::probe(mount) != prompt_store::Status::Ready) return CardStatus::Error;
     // A card can be inserted after an NVS reset, when only the new server
     // identity or an unrelated preference has been saved on the device.
     if ((previous.identity && !snapshot.identity) ||

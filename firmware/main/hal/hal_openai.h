@@ -15,13 +15,15 @@ struct OpenaiConfig_t {
     std::string sttModel;
     std::string ttsModel;
     std::string ttsVoice;
-    std::string systemPrompt;
+    std::string legacySystemPrompt;  // Import only, from older SD backups.
     std::string wakeWord;
 };
 
 namespace hal_openai {
 
 OpenaiConfig_t get_config();
+// Read the card once per conversation turn, never in the audio/config hot path.
+bool load_system_prompt(std::string& text, std::string& error);
 // Raw NVS values without compiled-in defaults; unset fields are empty.
 OpenaiConfig_t get_stored_config();
 void set_config(const OpenaiConfig_t& config);

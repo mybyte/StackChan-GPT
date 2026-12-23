@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "hal/backup_store.h"
+#include "hal/prompt_store.h"
 #include <psa/crypto.h>
 
 #include <chrono>
@@ -99,6 +100,26 @@ int main()
     check(load(result) == CardStatus::Ready && result.openai.apiKey == "text-fixture");
     check(!fs::exists(alt) && read(config).find("text-fixture") == std::string::npos);
     check(load(result) == CardStatus::Ready && result.openai.apiKey == "text-fixture");
+    fs::remove(config);
+
+    // A background save must not drop an old JSON-only prompt before migration.
+    write(config, R"({"version":1,"wifi":[],"openai":{"sys_prompt":"old prompt","chat_model":"test"}})");
+    check(load(result) == CardStatus::Ready && result.openai.legacySystemPrompt == "old prompt");
+    const auto legacy = read(config);
+    Backup_t snapshot;
+    snapshot.openai.chatModel = "test";
+    check(save(snapshot) == CardStatus::Error && read(config) == legacy);
+    check(prompt_store::migrate(mount.c_str(), result.openai.legacySystemPrompt));
+    check(save(snapshot) == CardStatus::Ready && read(config).find("sys_prompt") == std::string::npos);
+    check(load(result) == CardStatus::Ready && result.openai.legacySystemPrompt.empty());
+    const auto prompt = dir / "system_prompt.txt";
+    check(read(prompt) == "old prompt");
+    const std::string large(130 * 1024, 'x');
+    write(prompt, large);
+    snapshot.openai.chatModel = "new";
+    check(save(snapshot) == CardStatus::Ready && read(prompt) == large);
+    check(read(config).find("sys_prompt") == std::string::npos);
+    fs::remove(prompt);
     fs::remove(config);
     fs::remove(dir);
 }

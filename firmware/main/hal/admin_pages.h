@@ -42,7 +42,8 @@ inline constexpr char kAdminHead[] = R"html(
   p.sub { margin:0 0 18px; color:var(--muted); font-size:14px; }
   label { display:block; font-size:13px; font-weight:600; margin:12px 0 6px; color:#cbd5e1; }
   input, select, textarea { width:100%; padding:10px 12px; border-radius:10px; border:1px solid var(--border); background:#0f172a; color:var(--text); font-size:14px; }
-  textarea { min-height:80px; resize:vertical; }
+  textarea { min-height:200px; resize:vertical; line-height:1.5; }
+  #promptBytes { display:block; font-size:12px; color:var(--muted); text-align:right; }
   .row { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
   button { width:100%; padding:12px; border:none; border-radius:10px; font-size:15px; font-weight:600; cursor:pointer; margin-top:14px; }
   .btn-primary { background:var(--accent); color:#052e16; }
@@ -57,6 +58,16 @@ inline constexpr char kAdminHead[] = R"html(
   #nvsGroups th:first-child { text-align:left; }
   #nvsNote { margin:12px 0 0; }
   .badge { display:inline-block; padding:4px 10px; border-radius:999px; font-size:12px; font-weight:600; background:#064e3b; color:#6ee7b7; margin-bottom:10px; }
+  #wakeForm { margin:8px 0 18px; padding:16px; background:#0f172a; border:1px solid var(--border); border-radius:12px; }
+  #wakeForm h2 { font-size:16px; color:var(--text); }
+  #wakeForm .sub { margin:6px 0 10px; line-height:1.45; }
+  #localWakeWord { color:#6ee7b7; overflow-wrap:anywhere; }
+  #wakeFile { border-style:dashed; cursor:pointer; padding:8px; }
+  #wakeFile::file-selector-button { padding:7px 10px; border-radius:6px; border:0; margin-right:10px; background:#334155; color:#f8fafc; cursor:pointer; }
+  #wakeStatus { text-align:left; line-height:1.4; }
+  #wakeStatus:empty { margin:0; }
+  #wakeStatus[data-error] { color:#fca5a5; }
+  #wakeUpload:disabled { cursor:default; }
   [role=status] { margin-top:12px; font-size:14px; text-align:center; overflow-wrap:anywhere; }
   @media(max-width:420px) { .row { grid-template-columns:1fr; gap:0; } }
 </style>
@@ -71,15 +82,21 @@ function validatedPassword() {
 }
 async function request(path, data) {
   const options = {cache:'no-store', mode:'same-origin', redirect:'error'};
-  if (data) {
+  if (data !== undefined) {
+    const text = typeof data === 'string';
+    const binary = data instanceof Blob;
+    const type = binary ? 'application/octet-stream' : text ? 'text/plain; charset=utf-8' : 'application/json';
     options.method = 'POST';
-    options.headers = {'Content-Type':'application/json', 'X-StackChan':'1'};
-    options.body = JSON.stringify(data);
+    options.headers = {'Content-Type':type, 'X-StackChan':'1'};
+    options.body = text || binary ? data : JSON.stringify(data);
   }
   const response = await fetch(path, options);
   if (response.status === 401 && !byId('accessForm')) {
     location.replace('/');
     throw Error('Session expired. Please sign in again.');
+  }
+  if (response.ok && response.headers.has('X-Prompt-Source')) {
+    return {text:await response.text(), source:response.headers.get('X-Prompt-Source')};
   }
   const result = await response.json().catch(() => null);
   if (!response.ok || !result || result.ok === false) {
@@ -159,9 +176,20 @@ inline constexpr auto kWebPortalHtml = admin_page(kAdminHead, R"html(
     <h1>StackChan-GPT (Agent.ai)</h1>
     <div id="logoutStatus" role="status"></div>
     <div class="badge" id="keyBadge">Loading...</div>
+    <form id="wakeForm" method="post" aria-labelledby="wakeTitle">
+      <h2 id="wakeTitle">Local wake word</h2>
+      <p class="sub">Active phrase &middot; <strong id="localWakeWord">Loading...</strong></p>
+      <fieldset id="wakeControls" disabled>
+        <label for="wakeFile">Choose a trained model (.bin)</label>
+        <input id="wakeFile" type="file" accept=".bin" required aria-describedby="wakeHint">
+        <p id="wakeHint" class="sub">Replaces wake.bin on the microSD card and activates the new phrase immediately.</p>
+        <button id="wakeUpload" type="submit" class="btn-primary" disabled>Upload and activate</button>
+      </fieldset>
+      <div id="wakeStatus" role="status"></div>
+    </form>
     <form id="cfgForm" method="post">
     <fieldset id="settings" disabled>
-      <label for="wakeWord">Device Name / Wake Word ("What is my name?")</label>
+      <label for="wakeWord">Device name</label>
       <input type="text" id="wakeWord" placeholder="StackChan">
       <label for="apiKey">OpenAI API Key</label>
       <input type="password" id="apiKey" placeholder="sk-proj-..." autocomplete="off">
@@ -208,8 +236,6 @@ inline constexpr auto kWebPortalHtml = admin_page(kAdminHead, R"html(
           <input type="text" id="ttsModel" placeholder="tts-1">
         </div>
       </div>
-      <label for="systemPrompt">Robot Persona / System Prompt</label>
-      <textarea id="systemPrompt"></textarea>
       <button id="save" type="submit" class="btn-primary">Save OpenAI Configuration</button>
     </fieldset>
     </form>
@@ -217,6 +243,18 @@ inline constexpr auto kWebPortalHtml = admin_page(kAdminHead, R"html(
     <div id="status" role="status"></div>
     <p><a href="/web-search">Latest web search and source links</a></p>
   </div>
+  <section class="card" aria-labelledby="promptTitle">
+    <h2 id="promptTitle">Robot persona</h2>
+    <p class="sub">StackChan reads system_prompt.txt from the microSD card for each turn.
+      The file is plain text. Keep secrets out of it.</p>
+    <form id="promptForm">
+      <label for="systemPrompt">System prompt</label>
+      <textarea id="systemPrompt" rows="12" required disabled aria-describedby="promptBytes promptStatus"></textarea>
+      <output id="promptBytes" for="systemPrompt"></output>
+      <button id="savePrompt" type="submit" class="btn-primary" disabled>Save prompt to microSD</button>
+    </form>
+    <div id="promptStatus" role="status">Reading microSD...</div>
+  </section>
   <section class="card" aria-labelledby="nvsTitle">
     <button id="refreshNvs" type="button" aria-label="Refresh storage usage">Refresh</button>
     <h2 id="nvsTitle">Settings storage (NVS)</h2>
@@ -247,7 +285,7 @@ inline constexpr auto kWebPortalHtml = admin_page(kAdminHead, R"html(
   </div>
 </div>
 <script>
-const fields = ['wakeWord', 'baseUrl', 'chatModel', 'ttsVoice', 'sttModel', 'ttsModel', 'systemPrompt'];
+const fields = ['wakeWord', 'baseUrl', 'chatModel', 'ttsVoice', 'sttModel', 'ttsModel'];
 let nvsRequest = 0;
 async function refreshNvs() {
   const current = ++nvsRequest;
@@ -283,8 +321,62 @@ async function refreshNvs() {
   }
 }
 byId('refreshNvs').addEventListener('click', refreshNvs);
+const wakeFile = byId('wakeFile');
+const wakeUpload = byId('wakeUpload');
+const wakeStatus = byId('wakeStatus');
+let uploading = false;
+wakeFile.addEventListener('change', async () => {
+  const file = wakeFile.files[0];
+  wakeUpload.disabled = true;
+  wakeStatus.removeAttribute('data-error');
+  wakeStatus.textContent = '';
+  if (!file) return;
+  try {
+    if (!/\.bin$/i.test(file.name) || file.size !== 74000) {
+      throw Error('Choose a 74,000-byte model exported by train.py.');
+    }
+    const header = new Uint8Array(await file.slice(0, 72).arrayBuffer());
+    if (wakeFile.files[0] !== file) return;
+    const end = header.indexOf(0, 8);
+    const decoder = new TextDecoder('utf-8', {fatal:true});
+    if (!['SCWAKE01', 'SCWAKE02'].includes(decoder.decode(header.slice(0, 8))) || end <= 8) {
+      throw Error('Unsupported model format. Export it again with train.py.');
+    }
+    wakeStatus.textContent = 'Selected phrase · ' + decoder.decode(header.slice(8, end));
+    wakeUpload.disabled = false;
+  } catch (error) {
+    if (wakeFile.files[0] !== file) return;
+    wakeStatus.setAttribute('data-error', '');
+    wakeStatus.textContent = error.message;
+  }
+});
+byId('wakeForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  const file = wakeFile.files[0];
+  if (uploading || !file || wakeUpload.disabled || byId('wakeControls').disabled) return;
+  uploading = true;
+  wakeFile.disabled = wakeUpload.disabled = true;
+  wakeStatus.removeAttribute('data-error');
+  wakeStatus.textContent = 'Uploading and verifying on microSD...';
+  try {
+    const result = await request('/api/wake-word', file);
+    byId('localWakeWord').textContent = result.localWakeWord || 'Updated';
+    byId('wakeForm').reset();
+    wakeStatus.textContent = 'Saved and active. Say the new phrase in standby.';
+  } catch (error) {
+    wakeStatus.setAttribute('data-error', '');
+    wakeStatus.textContent = error.message;
+    wakeUpload.disabled = false;
+  } finally {
+    uploading = false;
+    wakeFile.disabled = false;
+  }
+});
 async function loadCfg() {
   const config = await request('/api/config');
+  byId('localWakeWord').textContent = config.localWakeWord;
+  byId('wakeControls').disabled = !config.canUploadWakeWord;
+  if (!config.canUploadWakeWord) wakeStatus.textContent = 'This firmware configuration does not support personal wake words.';
   byId('keyBadge').textContent = config.hasKey ? 'API key configured' : 'No API key configured';
   for (const id of fields) {
     const field = byId(id);
@@ -307,6 +399,37 @@ async function run(button, status, action) {
     byId(button).disabled = false;
   }
 }
+const promptField = byId('systemPrompt');
+function countPrompt() {
+  const bytes = new TextEncoder().encode(promptField.value).length;
+  byId('promptBytes').textContent = bytes.toLocaleString() + ' UTF-8 bytes';
+}
+promptField.addEventListener('input', countPrompt);
+async function loadPrompt() {
+  try {
+    const {text, source} = await request('/api/system-prompt');
+    promptField.value = text;
+    countPrompt();
+    byId('promptStatus').textContent = source === 'sd' ? 'Loaded from microSD.' :
+      source === 'default' ? 'No file yet. Showing the built-in prompt.' :
+      'No microSD mounted. Showing the built-in prompt. Insert a card before saving.';
+  } catch (error) {
+    byId('promptStatus').textContent = 'Could not load the prompt. ' + error.message;
+  } finally {
+    promptField.disabled = false;
+    byId('savePrompt').disabled = false;
+  }
+}
+byId('promptForm').addEventListener('submit', event => {
+  event.preventDefault();
+  run('savePrompt', 'promptStatus', async () => {
+    const text = promptField.value;
+    if (!text.trim()) throw Error('Enter a system prompt.');
+    const result = await request('/api/system-prompt', text);
+    refreshNvs();
+    return text === promptField.value ? result.message : 'Saved. You have newer unsaved edits.';
+  });
+});
 byId('cfgForm').addEventListener('submit', event => {
   event.preventDefault();
   run('save', 'status', async () => {
@@ -342,6 +465,7 @@ byId('logout').addEventListener('click', () => run('logout', 'logoutStatus', asy
   return 'Signed out.';
 }));
 loadCfg().catch(error => { byId('keyBadge').textContent = error.message; }).finally(refreshNvs);
+loadPrompt();
 </script>
 </body>
 </html>

@@ -4,6 +4,7 @@
 #include "admin_pages.h"
 #include "hal_openai.h"
 #include "hal_sd_backup.h"
+#include "local_wake.h"
 
 #include <esp_https_server.h>
 #include <esp_log.h>
@@ -16,6 +17,7 @@
 #include <psa/crypto.h>
 #include <wifi_manager.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -110,6 +112,53 @@ esp_err_t reply(httpd_req_t* req, const char* status, const char* body)
 esp_err_t unavailable(httpd_req_t* req)
 {
     return reply(req, "503 Service Unavailable", R"({"ok":false,"message":"Admin storage or security service unavailable."})");
+}
+
+esp_err_t upload_wake_word(httpd_req_t* req)
+{
+    // Close rather than draining an incomplete or oversized binary request.
+    auto reject = [req](const char* status, const char* message) {
+        httpd_resp_set_hdr(req, "Connection", "close");
+        reply(req, status, message);
+        return ESP_FAIL;
+    };
+    if (req->content_len != local_wake::Detector::kFileSize) {
+        return reject("400 Bad Request", R"({"ok":false,"message":"Choose a 74,000-byte wake model."})");
+    }
+
+    struct Stream {
+        httpd_req_t* request;
+        int64_t deadline;
+    } stream{req, seconds() + 20};
+    auto read = [](void* source, char* buffer, size_t count) -> int {
+        auto& stream = *static_cast<Stream*>(source);
+        if (seconds() >= stream.deadline) return -1;
+        return httpd_req_recv(stream.request, buffer, count);
+    };
+    switch (local_wake::upload(&stream, read)) {
+        case local_wake::Upload::Unsupported:
+            return reject("409 Conflict", R"({"ok":false,"message":"This firmware configuration does not support personal wake words."})");
+        case local_wake::Upload::NoMemory:
+            return reject("503 Service Unavailable", R"({"ok":false,"message":"Insufficient memory. Retry when StackChan is idle."})");
+        case local_wake::Upload::Incomplete:
+            return reject("408 Request Timeout", R"({"ok":false,"message":"Upload interrupted. Please try again."})");
+        case local_wake::Upload::Invalid:
+            return reply(req, "400 Bad Request", R"({"ok":false,"message":"Invalid or damaged wake model. Export it again with train.py."})");
+        case local_wake::Upload::NoCard:
+            return reply(req, "503 Service Unavailable", R"({"ok":false,"message":"Cannot access microSD. Check the card and retry."})");
+        case local_wake::Upload::WriteError:
+            return reply(req, "500 Internal Server Error", R"({"ok":false,"message":"Could not save and verify wake.bin. Check free space and write access."})");
+        case local_wake::Upload::Activated:
+            break;
+    }
+    // The label comes from the model, so return it with JSON escaping.
+    char body[256] = {};
+    cJSON* result = cJSON_CreateObject();
+    const bool encoded = result && cJSON_AddBoolToObject(result, "ok", true) &&
+                         cJSON_AddStringToObject(result, "localWakeWord", local_wake::status().c_str()) &&
+                         cJSON_PrintPreallocated(result, body, sizeof(body), false);
+    cJSON_Delete(result);
+    return reply(req, "200 OK", encoded ? body : R"({"ok":true})");
 }
 
 bool count_namespace(const char* name, size_t& entries)
@@ -282,9 +331,29 @@ esp_err_t dispatch(httpd_req_t* req)
         char marker[2]{}, type[32]{};
         if (httpd_req_get_hdr_value_str(req, "X-StackChan", marker, sizeof(marker)) != ESP_OK ||
             strcmp(marker, "1") != 0 ||
-            httpd_req_get_hdr_value_str(req, "Content-Type", type, sizeof(type)) != ESP_OK ||
-            strcmp(type, "application/json") != 0) {
+            httpd_req_get_hdr_value_str(req, "Content-Type", type, sizeof(type)) != ESP_OK) {
+            return reply(req, "403 Forbidden", R"({"ok":false,"message":"Expected a same-origin request."})");
+        }
+        if (path == "/api/wake-word") {
+            if (strcasecmp(type, "application/octet-stream") != 0) {
+                return reply(req, "415 Unsupported Media Type", R"({"ok":false,"message":"Send the binary wake model as application/octet-stream."})");
+            }
+            return upload_wake_word(req);
+        }
+        // The authenticated prompt upload is a text stream. Keep the small JSON
+        // limit for settings, passwords and all unauthenticated requests.
+        if (path == "/api/system-prompt") {
+            if (strcasecmp(type, "text/plain") && strcasecmp(type, "text/plain; charset=utf-8")) {
+                return reply(req, "415 Unsupported Media Type", R"({"ok":false,"message":"Send plain UTF-8 text."})");
+            }
+            return serve_admin_request(req, path, nullptr);
+        }
+        if (strcmp(type, "application/json") != 0) {
             return reply(req, "403 Forbidden", R"({"ok":false,"message":"Expected a same-origin JSON request."})");
+        }
+        if (path == "/api/config" && req->content_len > 4096) {
+            return reply(req, "413 Payload Too Large",
+                         R"({"ok":false,"message":"Save long prompts separately at /api/system-prompt."})");
         }
         if (!payload.read(req)) {
             return reply(req, "400 Bad Request", R"({"ok":false,"message":"Invalid JSON or request size."})");
@@ -345,6 +414,7 @@ bool start_web_config_server()
     tls.transport_mode = HTTPD_SSL_TRANSPORT_SECURE;
     tls.port_secure = 443;
     tls.httpd.max_open_sockets = 3;
+    tls.httpd.stack_size = std::max<size_t>(tls.httpd.stack_size, 12288);
     tls.httpd.uri_match_fn = httpd_uri_match_wildcard;
     tls.servercert = identity->certificate();
     tls.servercert_len = identity->cert_len;

@@ -9,8 +9,14 @@
 #include "tls_endpoint.h"
 #include "hal.h"
 #include "hal_sd_backup.h"
+#include "board/hal_bridge.h"
+#include "local_wake.h"
+#include "prompt_store.h"
 #include <openai_config.h>
 #include <settings.h>
+#include <esp_heap_caps.h>
+#include <esp_timer.h>
+#include <nvs.h>
 #include <ssid_manager.h>
 #include <mooncake_log.h>
 #include <stackchan/stackchan.h>
@@ -89,7 +95,6 @@ OpenaiConfig_t get_config()
     cfg.sttModel     = settings.GetString("stt_model", OPENAI_STT_MODEL_DEFAULT);
     cfg.ttsModel     = settings.GetString("tts_model", OPENAI_TTS_MODEL_DEFAULT);
     cfg.ttsVoice     = settings.GetString("tts_voice", OPENAI_TTS_VOICE_DEFAULT);
-    cfg.systemPrompt = settings.GetString("sys_prompt", OPENAI_SYSTEM_PROMPT_DEFAULT);
     cfg.wakeWord     = settings.GetString("wake_word", "StackChan");
 
     if (cfg.apiKey.empty() && std::string_view(OPENAI_API_KEY_DEFAULT).size() > 0) {
@@ -113,9 +118,6 @@ OpenaiConfig_t get_config()
     if (cfg.ttsVoice.empty()) {
         cfg.ttsVoice = OPENAI_TTS_VOICE_DEFAULT;
     }
-    if (cfg.systemPrompt.empty()) {
-        cfg.systemPrompt = OPENAI_SYSTEM_PROMPT_DEFAULT;
-    }
     if (cfg.wakeWord.empty()) {
         cfg.wakeWord = "StackChan";
     }
@@ -137,7 +139,6 @@ OpenaiConfig_t get_stored_config()
     cfg.sttModel     = settings.GetString("stt_model", "");
     cfg.ttsModel     = settings.GetString("tts_model", "");
     cfg.ttsVoice     = settings.GetString("tts_voice", "");
-    cfg.systemPrompt = settings.GetString("sys_prompt", "");
     cfg.wakeWord     = settings.GetString("wake_word", "");
     return cfg;
 }
@@ -166,7 +167,6 @@ static bool restore_missing_config(const OpenaiConfig_t& backup)
     restore_once("stt_model", stored.sttModel, backup.sttModel);
     restore_once("tts_model", stored.ttsModel, backup.ttsModel);
     restore_once("tts_voice", stored.ttsVoice, backup.ttsVoice);
-    restore_once("sys_prompt", stored.systemPrompt, backup.systemPrompt);
     if (stored.wakeWord.empty() && !backup.wakeWord.empty()) {
         settings.SetString("wake_word", backup.wakeWord);
         Settings sc_settings("stackchan", true);
@@ -176,9 +176,49 @@ static bool restore_missing_config(const OpenaiConfig_t& backup)
     return restored;
 }
 
+// Erase only after a verified migration or an explicit replacement on the card.
+static void retire_legacy_prompt()
+{
+    std::lock_guard<std::mutex> lock(_config_mutex);
+    nvs_handle_t handle;
+    if (nvs_open(_nvs_ns.data(), NVS_READWRITE, &handle) != ESP_OK) return;
+    auto result = nvs_erase_key(handle, "sys_prompt");
+    if (result == ESP_OK) result = nvs_commit(handle);
+    nvs_close(handle);
+    if (result != ESP_OK && result != ESP_ERR_NVS_NOT_FOUND) {
+        mclog::tagWarn(_tag, "Could not remove the legacy system prompt from NVS");
+    }
+}
+
+static size_t prompt_read_budget()
+{
+    // Reserve room for JSON escaping, serialization, audio and TLS.
+    return std::min(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) / 4,
+                    heap_caps_get_free_size(MALLOC_CAP_8BIT) / 10);
+}
+
+bool load_system_prompt(std::string& text, std::string& error)
+{
+    using prompt_store::Status;
+    Status status = Status::Unavailable;
+    hal_bridge::board_sd_card_session([&](const char* mount) {
+        status = prompt_store::read(mount, text, prompt_read_budget());
+    });
+    if (status == Status::Ready) return true;
+    if (status == Status::Missing || status == Status::Unavailable) {
+        text = OPENAI_SYSTEM_PROMPT_DEFAULT;
+        return true;
+    }
+    error = status == Status::TooLarge ? "Not enough memory for the SD system prompt. Shorten it in the portal."
+                                       : "Cannot read system_prompt.txt. Check the SD card and UTF-8 text.";
+    return false;
+}
+
 static void restore_from_sd_card()
 {
-    const auto result = hal_sd_backup::load();
+    const auto old_prompt = Settings(_nvs_ns.data(), false).GetString("sys_prompt");
+    const auto result = hal_sd_backup::load(old_prompt);
+    if (!old_prompt.empty() && result.promptMigrated) retire_legacy_prompt();
     if (!result.cardPresent) {
         return;
     }
@@ -228,15 +268,12 @@ void set_config(const OpenaiConfig_t& config)
     if (!config.ttsVoice.empty()) {
         settings.SetString("tts_voice", config.ttsVoice);
     }
-    if (!config.systemPrompt.empty()) {
-        settings.SetString("sys_prompt", config.systemPrompt);
-    }
     std::string clean_wake = trim_whitespace(config.wakeWord);
     if (!clean_wake.empty()) {
         settings.SetString("wake_word", clean_wake);
     }
 
-    mclog::tagInfo(_tag, "OpenAI config saved (name/wake={}, model={}, voice={})",
+    mclog::tagInfo(_tag, "OpenAI config saved (name={}, model={}, voice={})",
                    clean_wake.empty() ? "StackChan" : clean_wake, config.chatModel, config.ttsVoice);
     hal_sd_backup::request_save();
 }
@@ -262,7 +299,7 @@ void set_wake_word(std::string_view wake_word)
         Settings sc_settings("stackchan", true);
         sc_settings.SetString("device_name", clean);
     }
-    mclog::tagInfo(_tag, "Device wake word / name set to: {}", clean);
+    mclog::tagInfo(_tag, "Device name set to: {}", clean);
     hal_sd_backup::request_save();
 }
 
@@ -397,18 +434,74 @@ static esp_err_t handle_get_web_search_page(httpd_req_t* req)
     return httpd_resp_send(req, kWebSearchHtml, HTTPD_RESP_USE_STRLEN);
 }
 
+static esp_err_t prompt_error(httpd_req_t* req, prompt_store::Status status)
+{
+    using prompt_store::Status;
+    httpd_resp_set_type(req, "application/json");
+    if (status == Status::Invalid) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, R"({"ok":false,"message":"Use nonempty UTF-8 text without control characters."})");
+    }
+    httpd_resp_set_status(req, "503 Service Unavailable");
+    if (status == Status::Unavailable) {
+        return httpd_resp_sendstr(req, R"({"ok":false,"message":"Cannot mount microSD. Insert a writable card and retry."})");
+    }
+    return httpd_resp_sendstr(req, R"({"ok":false,"message":"Prompt transfer failed. Check the microSD card and retry."})");
+}
+
+static esp_err_t handle_prompt(httpd_req_t* req)
+{
+    using prompt_store::Status;
+    const bool upload = req->method == HTTP_POST;
+    bool started = false;
+    Status status = Status::Unavailable;
+    // The SD slot shares pins with the display. Bound network waits while mounted.
+    hal_bridge::board_sd_card_session([&](const char* mount) {
+        const auto deadline = esp_timer_get_time() + 15'000'000;
+        auto expired = [deadline] { return esp_timer_get_time() >= deadline; };
+        if (upload) {
+            status = prompt_store::write_stream(mount, req->content_len, [&](char* data, size_t count) {
+                return httpd_req_recv(req, data, count);
+            }, expired);
+        } else {
+            status = prompt_store::read_stream(mount, [&](const char* data, size_t count) {
+                if (!started) {
+                    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+                    httpd_resp_set_hdr(req, "X-Prompt-Source", "sd");
+                    started = true;
+                }
+                return httpd_resp_send_chunk(req, data, count) == ESP_OK;
+            }, expired);
+        }
+    });
+    if (started) return status == Status::Ready ? httpd_resp_send_chunk(req, nullptr, 0) : ESP_FAIL;
+    if (!upload && (status == Status::Unavailable || status == Status::Missing)) {
+        httpd_resp_set_type(req, "text/plain; charset=utf-8");
+        httpd_resp_set_hdr(req, "X-Prompt-Source", status == Status::Missing ? "default" : "no-card");
+        return httpd_resp_sendstr(req, OPENAI_SYSTEM_PROMPT_DEFAULT);
+    }
+    if (status != Status::Ready) return prompt_error(req, status);
+    retire_legacy_prompt();
+    httpd_resp_set_type(req, "application/json");
+    if (req->content_len > prompt_read_budget()) {
+        return httpd_resp_sendstr(req, R"({"ok":true,"message":"Saved to microSD. This prompt exceeds the currently available memory for a conversation."})");
+    }
+    return httpd_resp_sendstr(req, R"({"ok":true,"message":"System prompt saved to microSD."})");
+}
+
 static esp_err_t handle_get_config(httpd_req_t* req)
 {
     auto cfg    = get_config();
     cJSON* root = cJSON_CreateObject();
     cJSON_AddBoolToObject(root, "hasKey", has_api_key());
     cJSON_AddStringToObject(root, "wakeWord", cfg.wakeWord.c_str());
+    cJSON_AddStringToObject(root, "localWakeWord", local_wake::status().c_str());
+    cJSON_AddBoolToObject(root, "canUploadWakeWord", local_wake::supported());
     cJSON_AddStringToObject(root, "baseUrl", cfg.baseUrl.c_str());
     cJSON_AddStringToObject(root, "chatModel", cfg.chatModel.c_str());
     cJSON_AddStringToObject(root, "sttModel", cfg.sttModel.c_str());
     cJSON_AddStringToObject(root, "ttsModel", cfg.ttsModel.c_str());
     cJSON_AddStringToObject(root, "ttsVoice", cfg.ttsVoice.c_str());
-    cJSON_AddStringToObject(root, "systemPrompt", cfg.systemPrompt.c_str());
 
     char* json_str = cJSON_PrintUnformatted(root);
     httpd_resp_set_type(req, "application/json");
@@ -427,6 +520,16 @@ static esp_err_t handle_post_config(httpd_req_t* req, cJSON* root)
         return httpd_resp_sendstr(req, R"({"ok":false,"message":"Enter a valid HTTPS base URL."})");
     }
 
+    // Accept short prompts from older clients, but never send them to NVS.
+    if (auto* item = cJSON_GetObjectItem(root, "systemPrompt")) {
+        if (!cJSON_IsString(item)) return prompt_error(req, prompt_store::Status::Invalid);
+        auto status = prompt_store::Status::Unavailable;
+        hal_bridge::board_sd_card_session([&](const char* mount) {
+            status = prompt_store::write(mount, item->valuestring);
+        });
+        if (status != prompt_store::Status::Ready) return prompt_error(req, status);
+        retire_legacy_prompt();
+    }
     auto cfg = get_config();
     if (auto* item = cJSON_GetObjectItem(root, "wakeWord"); cJSON_IsString(item) && item->valuestring[0] != '\0') {
         cfg.wakeWord = item->valuestring;
@@ -450,14 +553,10 @@ static esp_err_t handle_post_config(httpd_req_t* req, cJSON* root)
     if (auto* item = cJSON_GetObjectItem(root, "ttsVoice"); cJSON_IsString(item) && item->valuestring[0] != '\0') {
         cfg.ttsVoice = item->valuestring;
     }
-    if (auto* item = cJSON_GetObjectItem(root, "systemPrompt"); cJSON_IsString(item) && item->valuestring[0] != '\0') {
-        cfg.systemPrompt = item->valuestring;
-    }
-
     set_config(cfg);
 
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_send(req, R"({"ok":true,"message":"OpenAI settings saved to StackChan NVS!"})",
+    return httpd_resp_send(req, R"({"ok":true,"message":"OpenAI settings saved."})",
                            HTTPD_RESP_USE_STRLEN);
 }
 
@@ -491,6 +590,7 @@ static esp_err_t handle_post_test_hardware(httpd_req_t* req)
 
 esp_err_t serve_admin_request(httpd_req_t* req, std::string_view path, cJSON* payload)
 {
+    if (path == "/api/system-prompt" && (req->method == HTTP_GET || req->method == HTTP_POST)) return handle_prompt(req);
     if (req->method == HTTP_GET) {
         if (path == "/") return handle_get_root(req);
         if (path == "/web-search") return handle_get_web_search_page(req);

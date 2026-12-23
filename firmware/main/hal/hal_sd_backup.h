@@ -29,10 +29,11 @@ struct Backup_t {
 struct LoadResult_t {
     bool cardPresent = false;
     bool hasBackup   = false;
+    bool promptMigrated = false;
     Backup_t backup;
 };
 
-LoadResult_t load();
+LoadResult_t load(std::string_view old_prompt);
 
 // Snapshots the current NVS state and writes it to the card from a background task.
 void request_save();

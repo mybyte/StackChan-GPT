@@ -58,7 +58,6 @@ private:
     std::atomic<bool> listening_{false};
     std::atomic<bool> processing_{false};
     std::atomic<bool> abort_requested_{false};
-    std::atomic<bool> wake_check_only_{false};
     ListeningMode listening_mode_ = kListeningModeAutoStop;
 
     mutable std::mutex audio_mutex_;
@@ -77,6 +76,7 @@ private:
     std::mutex live_mutex_;
     std::unique_ptr<WebSocket> live_ws_;
     std::string live_ws_base_;
+    std::string live_instructions_;  // Only for comparison with the next SD read while connected.
     std::atomic<bool> live_session_ready_{false};
     std::atomic<bool> live_is_realtime_api_{false};
     std::atomic<bool> live_turn_active_{false};
@@ -89,7 +89,7 @@ private:
     std::vector<int16_t> live_pre_onset_pcm_;
 
     void WorkerLoop();
-    void ProcessUtterance(std::vector<int16_t>&& pcm, bool is_wake_check);
+    void ProcessUtterance(std::vector<int16_t>&& pcm);
     void EmitJsonString(const std::string& json_str);
     void EmitTtsState(const char* state, const char* text = nullptr);
     void EmitSttText(const std::string& text);
