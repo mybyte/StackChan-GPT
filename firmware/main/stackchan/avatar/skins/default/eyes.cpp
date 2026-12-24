@@ -99,7 +99,8 @@ void DefaultEyes::setEmotion(const Emotion& emotion)
         }
     };
 
-    switch (emotion) {
+    if (emotion >= Emotion::Count) return;
+    switch (expressions[static_cast<size_t>(emotion)].pose) {
         case Emotion::Neutral:
             apply_style(100, 0);
             break;

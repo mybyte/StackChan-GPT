@@ -145,8 +145,7 @@ void parse_emotion_prefix(std::string& text, std::string& emotion)
         if (close != std::string::npos && close <= 16) {
             std::string tag = text.substr(1, close - 1);
             std::transform(tag.begin(), tag.end(), tag.begin(), [](unsigned char c) { return std::tolower(c); });
-            if (tag == "happy" || tag == "laughing" || tag == "sad" || tag == "crying" || tag == "angry" ||
-                tag == "doubtful" || tag == "sleepy" || tag == "neutral") {
+            if (stackchan::avatar::findEmotion(tag) != stackchan::avatar::Emotion::Count) {
                 emotion = tag;
                 text.erase(0, close + 1);
                 size_t next_start = text.find_first_not_of(" \t\r\n");
@@ -198,6 +197,24 @@ std::string http_chat_model(const OpenaiConfig_t& cfg)
 bool build_system_prompt(const OpenaiConfig_t& cfg, bool live_voice, std::string& prompt, std::string& error)
 {
     if (!hal_openai::load_system_prompt(prompt, error)) return false;
+    if (!live_voice && prompt == OPENAI_SYSTEM_PROMPT_DEFAULT) {
+        bool animated;
+        {
+            LvglLockGuard lock;
+            auto& robot = GetStackChan();
+            animated = robot.hasAvatar() && robot.avatar().usesClips();
+        }
+        if (animated) {
+            using namespace stackchan::avatar;
+            prompt += " You may also use [crying]";
+            for (size_t i = static_cast<size_t>(Emotion::Smug); i < static_cast<size_t>(Emotion::Count); ++i) {
+                prompt += ", [";
+                prompt += expressions[i].name;
+                prompt += "]";
+            }
+            prompt += " as the opening emotion tag.";
+        }
+    }
     std::string name   = cfg.wakeWord.empty() ? std::string("StackChan") : cfg.wakeWord;
     prompt += "\nYour device name is " + name + ". Use it as your name unless your persona specifies another.";
     prompt +=
@@ -926,7 +943,7 @@ void OpenaiProtocol::ProcessUtterance(std::vector<int16_t>&& pcm)
         Application::GetInstance().ScheduleResponseUpdate([]() {
             auto* display = Board::GetInstance().GetDisplay();
             if (display) {
-                display->SetEmotion("doubtful");
+                display->SetEmotion("thinking");
                 display->SetChatMessage("thinking", "Thinking...");
             }
         });

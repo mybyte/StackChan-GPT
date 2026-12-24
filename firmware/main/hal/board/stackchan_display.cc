@@ -16,6 +16,7 @@
 #include <lvgl.h>
 #include <lvgl_theme.h>
 #include <stackchan/stackchan.h>
+#include <stackchan/avatar/skins/sd/sd_avatar.h>
 #include <assets/lang_config.h>
 #include <hal/hal.h>
 
@@ -248,11 +249,11 @@ void StackChanAvatarDisplay::SetupUI()
         return;
     }
 
+    // The card and LCD share GPIO35. Finish SD access before locking the UI.
+    std::unique_ptr<DefaultAvatar> avatar = SdAvatar::load();
+    if (!avatar) avatar = std::make_unique<DefaultAvatar>();
+    ESP_LOGI(TAG, "Creating %s avatar", avatar->usesClips() ? "microSD" : "built-in");
     DisplayLockGuard lock(this);
-
-    ESP_LOGI(TAG, "Creating Stack-chan Avatar...");
-
-    auto avatar = std::make_unique<DefaultAvatar>();
     avatar->init(lv_screen_active());
     avatar->getPanel()->onClick().connect([]() {
         static uint32_t last_toggle_tick = 0;
@@ -267,9 +268,11 @@ void StackChanAvatarDisplay::SetupUI()
         }
     });
 
+    if (!avatar->usesClips()) {
+        stackchan.addModifier(std::make_unique<BreathModifier>());
+        blink_modifier_id_ = stackchan.addModifier(std::make_unique<BlinkModifier>());
+    }
     stackchan.attachAvatar(std::move(avatar));
-    stackchan.addModifier(std::make_unique<BreathModifier>());
-    blink_modifier_id_ = stackchan.addModifier(std::make_unique<BlinkModifier>());
 
     preview_image_ = lv_image_create(lv_screen_active());
     lv_obj_set_size(preview_image_, 320, 240);
@@ -330,46 +333,45 @@ void StackChanAvatarDisplay::SetEmotion(const char* emotion)
 
     DisplayLockGuard lock(this);
 
-    // ESP_LOGE(TAG, "SetEmotion: %s", emotion);
+    auto& avatar    = stackchan.avatar();
+    auto& motion    = stackchan.motion();
+    auto expression = findEmotion(emotion);
+    if (expression == Emotion::Count) expression = Emotion::Neutral;
+    avatar.setEmotion(expression);
 
-    auto& avatar = stackchan.avatar();
-
-    // Map emotion string to stackchan::Emotion and expressive servo posture
-    auto& motion = stackchan.motion();
-    if (strcmp(emotion, "neutral") == 0) {
-        avatar.setEmotion(Emotion::Neutral);
-    } else if (strcmp(emotion, "happy") == 0) {
-        avatar.setEmotion(Emotion::Happy);
+    // Clips include their own artwork. Keep the existing motor responses for both skins.
+    if (expression == Emotion::Happy) {
         if (!motion.isMoving()) {
             motion.pitchServo().moveWithSpeed(220, 240);
         }
-    } else if (strcmp(emotion, "laughing") == 0) {
-        avatar.setEmotion(Emotion::Happy);
-        avatar.clearDecorators();
-        avatar.addDecorator(std::make_unique<HeartDecorator>(lv_screen_active(), 3000));
+    } else if (expression == Emotion::Laughing) {
+        if (!avatar.usesClips()) {
+            avatar.clearDecorators();
+            avatar.addDecorator(std::make_unique<HeartDecorator>(lv_screen_active(), 3000));
+        }
         if (!motion.isMoving()) {
             motion.pitchServo().moveWithSpeed(280, 280);
         }
-    } else if (strcmp(emotion, "angry") == 0) {
-        avatar.setEmotion(Emotion::Angry);
+    } else if (expression == Emotion::Angry && !avatar.usesClips()) {
         avatar.clearDecorators();
         avatar.addDecorator(std::make_unique<AngryDecorator>(lv_screen_active(), 3000));
-    } else if (strcmp(emotion, "sad") == 0) {
-        avatar.setEmotion(Emotion::Sad);
+    } else if (expression == Emotion::Sad) {
         if (!motion.isMoving()) {
             motion.pitchServo().moveWithSpeed(40, 160);
         }
-    } else if (strcmp(emotion, "crying") == 0) {
-        avatar.setEmotion(Emotion::Sad);
-        avatar.clearDecorators();
-        avatar.addDecorator(std::make_unique<SweatDecorator>(lv_screen_active(), 3000));
+    } else if (expression == Emotion::Crying) {
+        if (!avatar.usesClips()) {
+            avatar.clearDecorators();
+            avatar.addDecorator(std::make_unique<SweatDecorator>(lv_screen_active(), 3000));
+        }
         if (!motion.isMoving()) {
             motion.pitchServo().moveWithSpeed(30, 160);
         }
-    } else if (strcmp(emotion, "sleepy") == 0) {
-        avatar.setEmotion(Emotion::Sleepy);
-        avatar.setSpeech("Zzz…");
-        placeholder_ = Placeholder::Sleeping;
+    } else if (expression == Emotion::Sleepy) {
+        if (!avatar.usesClips()) {
+            avatar.setSpeech("Zzz…");
+            placeholder_ = Placeholder::Sleeping;
+        }
 
         // Stop idle motion
         ESP_LOGW(TAG, "Stop idle motion");
@@ -382,12 +384,6 @@ void StackChanAvatarDisplay::SetEmotion(const char* emotion)
 
         // Return to default pose
         motion.pitchServo().moveWithSpeed(0, 80);
-
-    } else if (strcmp(emotion, "doubtful") == 0) {
-        avatar.setEmotion(Emotion::Doubt);
-    } else {
-        ESP_LOGW(TAG, "Unknown emotion: %s, using NEUTRAL", emotion);
-        avatar.setEmotion(Emotion::Neutral);
     }
 
     // Resync blink modifier base eye weights
@@ -415,6 +411,10 @@ void StackChanAvatarDisplay::SetChatMessage(const char* role, const char* conten
     if (strcmp(role, "thinking") == 0) {
         if (!*content && placeholder_ != Placeholder::Thinking) {
             return;  // A reply or alert already replaced the placeholder.
+        }
+        if (!*content && stackchan.avatar().getEmotion() == Emotion::Thinking) {
+            // Empty transcription resumes listening without a status change.
+            stackchan.avatar().setEmotion(Emotion::Neutral);
         }
         placeholder_ = *content ? Placeholder::Thinking : Placeholder::None;
     } else if (strcmp(role, "system") == 0 || strcmp(role, "assistant") == 0) {
@@ -514,12 +514,11 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
     }
 
     auto& avatar = stackchan.avatar();
-    auto& motion = stackchan.motion();
 
     DisplayLockGuard lock(this);
 
-    bool is_idle      = false;
-    bool is_listening = false;
+    bool is_idle = false;
+    avatar.setActivity(Emotion::Neutral);
 
     // Audio and the first caption can arrive in either order. A delayed
     // SPEAKING status must never erase a caption that's already on screen.
@@ -529,13 +528,13 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
     }
 
     if (strcmp(status, Lang::Strings::LISTENING) == 0) {
+        avatar.setActivity(Emotion::Listening);
         if (speaking_modifier_id_ >= 0) {
             stackchan.removeModifier(speaking_modifier_id_);
             avatar.mouth().setWeight(0);
             speaking_modifier_id_ = -1;
         }
 
-        is_listening = true;
         hal_openai::set_thinking_led_active(false);
         if (!hal_openai::is_custom_led_active()) {
             stackchan.leftNeonLight().setColor(0, 140, 0);
@@ -563,6 +562,7 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
         }
 
     } else if (strcmp(status, Lang::Strings::SPEAKING) == 0) {
+        avatar.setActivity(Emotion::Speaking);
         if (speaking_modifier_id_ < 0) {
             // Enable subtle speaking head motion (nods & yaw drift) alongside mouth animation
             speaking_modifier_id_ = stackchan.addModifier(std::make_unique<SpeakingModifier>(0, 180, true));
@@ -591,7 +591,9 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
             if (idle_motion_level_ > 0) {
                 CreateIdleMotionModifier();
             }
-            idle_expression_modifier_id_ = stackchan.addModifier(std::make_unique<IdleExpressionModifier>());
+            if (!avatar.usesClips()) {
+                idle_expression_modifier_id_ = stackchan.addModifier(std::make_unique<IdleExpressionModifier>());
+            }
         }
 
         _is_xiaozhi_idle = true;
@@ -604,12 +606,6 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
             stackchan.removeModifier(idle_expression_modifier_id_);
             idle_expression_modifier_id_ = -1;
         }
-
-        // if (!is_listening) {
-        //     // Return to default pose
-        //     motion.pitchServo().moveWithSpeed(200, 350);
-        //     motion.yawServo().moveWithSpeed(0, 350);
-        // }
 
         _is_xiaozhi_idle = false;
     }

@@ -24,6 +24,9 @@ public:
     void init(lv_obj_t* parent, const lv_font_t* font = &lv_font_montserrat_16);
     uitk::lvgl_cpp::Container* getPanel() const;
 
+protected:
+    virtual void createFace(lv_obj_t* panel);
+
 private:
     std::unique_ptr<uitk::lvgl_cpp::Container> _pannel;
 };

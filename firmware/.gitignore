@@ -71,3 +71,7 @@ sdkconfig.defaults.local
 *.bin
 
 xiaozhi-esp32/
+
+# Personal avatar packs and the device's active selection
+/avatars/*.sca
+/avatars/active.txt

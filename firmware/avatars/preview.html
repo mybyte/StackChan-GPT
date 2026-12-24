@@ -1,0 +1,318 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MIT -->
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>StackChan · Avatar player</title>
+<style>
+  :root { color-scheme: dark; --gold:#ffd375; --blue:#bbd9ef; --muted:#91a9be; --line:#2c4054;
+          font: 15px/1.35 system-ui,sans-serif; color:#eef6ff; background:#0b111c }
+  * { box-sizing:border-box }
+  [hidden] { display:none !important }
+  body { margin:0; min-height:100vh; padding:0 clamp(16px,4vw,70px) 32px;
+         background:radial-gradient(ellipse at 18% 0%, #162b3e, transparent 62%) }
+  header, main, #error { max-width:1420px; margin:auto }
+  header, .row, .controls, button { display:flex; align-items:center; gap:12px }
+  header { padding:22px 0; border-bottom:1px solid var(--line); margin-bottom:26px }
+  header strong { font-size:20px; letter-spacing:-.7px }
+  header span { color:var(--blue); border-left:1px solid #405267; padding-left:14px }
+  svg { width:21px; height:21px; stroke:currentColor; stroke-width:1.75; fill:none;
+        stroke-linecap:round; stroke-linejoin:round; flex:none }
+  .logo { width:38px; height:38px; color:var(--gold); stroke-width:2 }
+  button { font:inherit; font-weight:600; color:var(--blue); border:1px solid #3b5064; background:#18293b;
+           border-radius:9px; cursor:pointer; padding:10px 15px; justify-content:center; gap:8px }
+  button:hover { color:white; background:#243c51; border-color:#769ab3 }
+  button:focus-visible { outline:3px solid white; outline-offset:3px }
+  #file, small, .count { color:var(--muted); font:13px/1.3 ui-monospace,Consolas,monospace }
+  #file { margin-left:auto; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0 }
+  #open { flex:none; font-size:14px }
+  h1, h2 { margin:0; font-size:clamp(20px,1.9vw,28px); letter-spacing:-.6px; font-weight:650 }
+  .row { margin-bottom:16px; height:38px }
+  .push { margin-left:auto }
+  .count { color:var(--gold); font-weight:600 }
+  #error { margin-bottom:20px; color:#ffb5a4 }
+  #empty { min-height:55vh; border:2px dashed #41617a; background:#11223580; border-radius:20px;
+           flex-direction:column; width:100%; gap:14px; padding:40px 16px }
+  #empty svg { width:52px; height:52px; color:var(--gold); stroke-width:1.2 }
+  #empty strong { color:white; font-size:24px; letter-spacing:-.65px }
+  #empty span { font-weight:400; color:var(--blue) }
+  body.drag::after { content:'Drop an .sca file'; position:fixed; inset:12px; z-index:5; border-radius:14px;
+                     display:grid; place-items:center; font-size:26px; font-weight:600; pointer-events:none;
+                     background:#0c192bee; border:2px dashed var(--gold); color:var(--gold) }
+  #deck { display:grid; grid-template-columns:minmax(0, .98fr) minmax(0, 1fr);
+          gap:clamp(24px,3vw,54px); align-items:start }
+  #player { position:sticky; top:16px; min-width:0 }
+  .screen { border:1px solid #405468; background:#172838; padding:7px; border-radius:16px;
+            box-shadow:inset 0 2px #ffffff0b,0 16px 36px #0003 }
+  canvas { display:block; width:100%; aspect-ratio:4/3; object-fit:contain }
+  #display { border-radius:9px; background:#080e18 }
+  .controls { gap:8px; margin-top:14px }
+  .controls button { width:44px; height:44px; border-radius:50%; padding:0 }
+  #play { color:#1e2230; background:var(--gold); border-color:var(--gold); width:50px; height:50px }
+  #play:hover { background:#ffe5a7 }
+  #cycle { width:auto; padding:0 15px; border-radius:24px; font-size:14px; font-weight:500 }
+  #cycle[aria-pressed=true] { border-color:var(--gold); color:var(--gold); background:#423623 }
+  #progress { height:4px; background:#25384d; margin-top:18px; border-radius:2px; overflow:hidden }
+  #progress div { height:100%; background:var(--gold) }
+  #grid { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:clamp(6px,.65vw,12px) }
+  #grid button { display:block; padding:0; min-width:0; overflow:hidden; font-size:clamp(11px,.91vw,14px);
+                 border-color:var(--line); background:#152334; font-weight:500 }
+  #grid canvas { pointer-events:none }
+  #grid span { display:block; padding:4px 0 5px }
+  #grid button:hover { border-color:#8baec8; background:#25435d }
+  #grid [aria-pressed=true] { border-color:var(--gold); box-shadow:0 0 0 1px var(--gold);
+                              background:var(--gold); color:#131d29; font-weight:700 }
+  #player:is(:fullscreen,.expanded) { position:fixed; inset:0; z-index:2; background:#0b111c; padding:3vmin;
+                                     display:flex; flex-direction:column }
+  #player:is(:fullscreen,.expanded) .screen { flex:1; min-height:0; background:#080e18 }
+  #player:is(:fullscreen,.expanded) #display { height:100% }
+  @media(max-width:1030px) { #grid { grid-template-columns:repeat(4,minmax(0,1fr)) } }
+  @media(max-width:780px) {
+    #deck { grid-template-columns:1fr; gap:20px }
+    #grid { grid-template-columns:repeat(auto-fit,minmax(83px,1fr)) }
+    #grid button { font-size:12px }
+    #player { position:static }
+    header { padding:16px 0; margin-bottom:14px; gap:8px }
+    header span, #hints { display:none }
+    .row { margin-bottom:8px }
+    .controls { gap:6px; margin-top:10px }
+    .controls button { width:38px; height:38px }
+    #cycle, #open { font-size:13px; padding:8px 10px }
+    #play { width:44px; height:44px }
+  }
+  @media(max-width:470px) {
+    #grid { grid-template-columns:repeat(3,minmax(0,1fr)) }
+    #file { font-size:11px }
+    #cycle svg, #open svg { display:none }
+    .row { gap:8px }
+    small { font-size:11px }
+  }
+</style>
+
+<header>
+  <svg class="logo" viewBox="0 0 42 42" aria-hidden="true">
+    <circle cx="21" cy="21" r="13" fill="#20354b" stroke="#bbd9ef"/>
+    <path d="M10 19C-9 33 8 34 25 25S44 7 31 12M32 2v6m-3-3h6"/>
+    <path d="M17 16v3m7-3v3" stroke="#bbd9ef" stroke-width="3"/>
+  </svg>
+  <strong>StackChan</strong><span>Avatar player</span>
+  <div id="file"></div>
+  <button id="open">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 19V5h7l3 3h7v3M3 19l3-8h16l-3 8z"/></svg>
+    Open pack
+  </button>
+  <input id="picker" hidden type="file" accept=".sca">
+</header>
+<p id="error" role="alert" hidden></p>
+<main>
+  <button id="empty">
+    <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M7 29V11l8-8h10v26zM14 9v4m4-7v7m4-7v7M11 18h10v7H11z"/></svg>
+    <strong>Open an avatar pack</strong>
+    <span>Choose or drop a local .sca file to preview all 36 reactions.</span>
+  </button>
+  <div id="deck" hidden>
+    <section id="player" aria-label="Animation player">
+      <div class="row">
+        <span class="count" id="index"></span>
+        <h1 id="name" aria-live="polite"></h1>
+        <small class="push" id="timing"></small>
+      </div>
+      <div class="screen"><canvas id="display" width="320" height="240" aria-labelledby="name"></canvas></div>
+      <div id="progress"><div></div></div>
+      <div class="controls">
+        <button id="previous" title="Previous reaction (←)" aria-label="Previous reaction">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5v14m12-13L9 12l9 6z" fill="currentColor"/></svg>
+        </button>
+        <button id="play" aria-label="Pause" title="Pause (Space)">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor"/></svg>
+        </button>
+        <button id="next" title="Next reaction (→)" aria-label="Next reaction">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 5v14M6 6l9 6-9 6z" fill="currentColor"/></svg>
+        </button>
+        <button class="push" id="cycle" aria-pressed="false" title="Advance after each loop">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11V9a3 3 0 0 1 3-3h14m-4-4 4 4-4 4M21 13v2a3 3 0 0 1-3 3H4m4 4-4-4 4-4"/></svg>
+          Cycle all
+        </button>
+        <button id="full" title="Full screen (F)" aria-label="Full screen">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg>
+        </button>
+      </div>
+    </section>
+    <section aria-label="Reactions">
+      <div class="row">
+        <h2>Reactions</h2><span class="count">36</span>
+        <small id="hints" class="push">← → Select &nbsp; Space Play / pause</small>
+      </div>
+      <div id="grid"></div>
+    </section>
+  </div>
+</main>
+<script>
+"use strict";
+const embedded = /*PACK_DATA*/"";
+const labels = ["Neutral","Happy","Laughing","Angry","Sad","Crying","Sleepy","Doubtful","Speaking",
+  "Listening","Thinking","Smug","Wink","Love","Surprised","Scared","Confused","Annoyed","Bored",
+  "Eye roll","Suspicious","Embarrassed","Dizzy","Sick","Cool","Greedy","Cheering","Waving",
+  "Facepalm","Shrug","Thumbs up","Dancing","Furious","Evil","Shocked","Toasting"];
+const limit = 768 * 1024;
+const $ = id => document.getElementById(id);
+const player = $("player"), grid = $("grid"), picker = $("picker");
+const screenContext = $("display").getContext("2d", {alpha:false});
+const frame = screenContext.createImageData(320,240);
+const rgba = new Uint32Array(frame.data.buffer);
+let pack, current = 0, step = 0, timer, playing = false, cycle = false, request = 0;
+
+// Validate the complete file before switching away from a working pack.
+function parse(bytes) {
+  const view = new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  const read = offset => view.getUint16(offset,true);
+  const check = valid => { if (!valid) throw Error("Invalid SCA1 pack. Choose a complete 36-reaction .sca file."); };
+  const palette = 8 + labels.length * 4, tiles = palette + 512;
+  check(bytes.length >= tiles && bytes.length <= limit && view.getUint32(0) === 0x53434131);
+  const tileCount = read(4), blockCount = read(6), blocks = tiles + 64 * tileCount;
+  const maps = blocks + 24 * blockCount;
+  check(tileCount && blockCount && maps <= bytes.length);
+  let end = maps;
+  const clips = labels.map((_,i) => {
+    const count = read(8 + i*4), ms = read(10 + i*4), offset = end;
+    check(count && count <= 64 && ms >= 50 && ms <= 3000);
+    end += 200 * count;
+    return {count, ms, offset};
+  });
+  check(end === bytes.length);
+  for (let p = blocks; p < maps; p += 2) check(read(p) < tileCount);
+  for (let p = maps; p < end; p += 2) check(read(p) < blockCount);
+  const colors = new Uint8ClampedArray(256 * 4);
+  for (let i=0; i<256; i++) {
+    const c = read(palette + 2*i);
+    colors.set([(c>>11)*255/31, ((c>>5)&63)*255/63, (c&31)*255/31, 255],4*i);
+  }
+  return {bytes, read, clips, tiles, blocks, colors:new Uint32Array(colors.buffer)};
+}
+
+function draw(data,clip,index,context) {
+  const map = data.clips[clip].offset + 200*index;
+  for (let block=0; block<100; block++) {
+    const offset = data.blocks + 24*data.read(map + 2*block);
+    const origin = (block%10)*32 + Math.floor(block/10)*24*320;
+    for (let tile=0; tile<12; tile++) {
+      let src = data.tiles + 64*data.read(offset + 2*tile);
+      let dst = origin + (tile%4)*8 + Math.floor(tile/4)*8*320;
+      for (let row=0; row<8; row++, dst+=320)
+        for (let x=0; x<8; x++) rgba[dst+x] = data.colors[data.bytes[src++]];
+    }
+  }
+  context.putImageData(frame,0,0);
+}
+
+function schedule() {
+  clearTimeout(timer);
+  if (!pack || !playing || document.hidden) return;
+  timer = setTimeout(() => {
+    step = (step + 1) % pack.clips[current].count;
+    if (!step && cycle) select(current+1);
+    else render();
+  },pack.clips[current].ms);
+}
+function render() {
+  const {ms,count} = pack.clips[current];
+  draw(pack,current,step,screenContext);
+  $("timing").textContent = (step+1) + " / " + count + " · " + ms + " ms";
+  $("progress").firstElementChild.style.width = (step+1)*100/count + "%";
+  schedule();
+}
+function select(index) {
+  current = (index+labels.length) % labels.length;
+  step = 0;
+  $("index").textContent = String(current+1).padStart(2,"0");
+  $("name").textContent = labels[current];
+  for (let i=0; i<labels.length; i++) grid.children[i].setAttribute("aria-pressed", i === current);
+  render();
+}
+function togglePlay() {
+  playing = !playing;
+  const action = playing ? "Pause" : "Play";
+  $("play").setAttribute("aria-label",action);
+  $("play").title = action + " (Space)";
+  $("play").querySelector("path").setAttribute("d", playing ? "M6 5h4v14H6zM14 5h4v14h-4z" : "M7 4l12 8-12 8z");
+  schedule();
+}
+function load(bytes,name) {
+  const data = parse(bytes);
+  const cards = labels.map((label,i) => {
+    const button = document.createElement("button"), canvas = document.createElement("canvas");
+    canvas.width = 320; canvas.height = 240; canvas.setAttribute("aria-hidden","true");
+    draw(data,i,Math.floor(data.clips[i].count/2),canvas.getContext("2d",{alpha:false}));
+    const caption = document.createElement("span");
+    caption.textContent = label;
+    button.append(canvas,caption);
+    button.onclick = () => select(i);
+    return button;
+  });
+  grid.replaceChildren(...cards);
+  pack = data;
+  $("file").textContent = name;
+  $("error").hidden = $("empty").hidden = true;
+  $("deck").hidden = false;
+  if (!playing) togglePlay();
+  select(0);
+}
+function fail(error) {
+  $("error").textContent = error.message || "Could not open the pack.";
+  $("error").hidden = false;
+}
+async function openFile(file) {
+  if (!file) return;
+  const token = ++request;
+  try {
+    if (!/\.sca$/i.test(file.name) || /\.env/i.test(file.name) || file.size > limit)
+      throw Error("Choose an .sca file up to 768 KiB.");
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (token === request) load(bytes,file.name);
+  } catch (error) { if (token === request) fail(error); }
+}
+$("empty").onclick = $("open").onclick = () => picker.click();
+picker.onchange = () => { openFile(picker.files[0]); picker.value = ""; };
+document.ondragover = event => { event.preventDefault(); document.body.classList.add("drag"); };
+document.ondragleave = event => { if (!event.relatedTarget) document.body.classList.remove("drag"); };
+document.ondrop = event => {
+  event.preventDefault(); document.body.classList.remove("drag"); openFile(event.dataTransfer.files[0]);
+};
+$("previous").onclick = () => select(current-1);
+$("next").onclick = () => select(current+1);
+$("play").onclick = togglePlay;
+$("cycle").onclick = () => $("cycle").setAttribute("aria-pressed", cycle = !cycle);
+document.onvisibilitychange = schedule;
+function fullLabel() {
+  const active = document.fullscreenElement || player.classList.contains("expanded");
+  const text = active ? "Exit full screen" : "Full screen";
+  $("full").title = text + " (F)";
+  $("full").setAttribute("aria-label",text);
+}
+document.onfullscreenchange = fullLabel;
+$("full").onclick = async () => {
+  if (document.fullscreenElement) return document.exitFullscreen();
+  if (player.classList.contains("expanded")) player.classList.remove("expanded");
+  else {
+    try { await player.requestFullscreen(); }
+    catch { player.classList.add("expanded"); }
+  }
+  fullLabel();
+};
+document.onkeydown = event => {
+  if (!pack || event.altKey || event.ctrlKey || event.metaKey) return;
+  if (event.key === "Escape") { player.classList.remove("expanded"); fullLabel(); return; }
+  if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+    select(current + (event.key === "ArrowLeft" ? -1 : 1));
+    if (grid.contains(event.target)) grid.children[current].focus();
+  } else if (event.key === " " && (!event.target.closest("button") || grid.contains(event.target))) togglePlay();
+  else if (event.key.toLowerCase() === "f") $("full").click();
+  else return;
+  event.preventDefault();
+};
+if (embedded) {
+  try { load(Uint8Array.from(atob(embedded), c => c.charCodeAt(0)), "Embedded avatar"); }
+  catch (error) { fail(error); }
+}
+</script>
+</html>
