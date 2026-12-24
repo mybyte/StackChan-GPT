@@ -23,8 +23,13 @@ int main()
     for (const char* args : {"{", "{}", "null", R"({"query":2})", R"({"query":"   "})"})
         check(!make_request(args, "gpt-4.1-mini", "", request, error), "reject invalid query");
     check(!make_request("{\"query\":\"" + std::string(1025, 'a') + "\"}", "gpt-4.1-mini", "", request, error), "query size bound");
-    check(make_request(R"({"query":"Today's Los Angeles news"})", "gpt-4.1-mini", "2026-11-06", request, error), "build request");
+    const std::string prefix = "Current local date and time: 2026-11-06T09:30:00-08:00\n";
+    check(make_request(R"({"query":"Today's Los Angeles news"})", "gpt-4.1-mini", prefix, request, error), "build request");
     cJSON* root = cJSON_Parse(request.c_str());
+    check(std::string(cJSON_GetObjectItem(root, "instructions")->valuestring).rfind(prefix + "Search", 0) == 0,
+          "clock precedes search instructions");
+    check(std::string(cJSON_GetObjectItem(root, "input")->valuestring) == "Today's Los Angeles news",
+          "leave user query unchanged");
     check(cJSON_IsFalse(cJSON_GetObjectItem(root, "store")), "do not store search");
     check(std::string(cJSON_GetObjectItem(root,"tool_choice")->valuestring) == "required", "search is required");
     cJSON* tool = cJSON_GetArrayItem(cJSON_GetObjectItem(root,"tools"),0);

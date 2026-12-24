@@ -76,7 +76,7 @@ private:
     std::mutex live_mutex_;
     std::unique_ptr<WebSocket> live_ws_;
     std::string live_ws_base_;
-    std::string live_instructions_;  // Only for comparison with the next SD read while connected.
+    std::string live_instructions_;  // Stable prompt for session reuse and fresh Realtime overrides.
     std::atomic<bool> live_session_ready_{false};
     std::atomic<bool> live_is_realtime_api_{false};
     std::atomic<bool> live_turn_active_{false};

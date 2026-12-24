@@ -11,7 +11,7 @@ cJSON* make_tool(bool flat_format);
 // Hosted Responses/Live tool: { "type": "web_search", "external_web_access": true }.
 cJSON* make_hosted_tool();
 bool make_request(const std::string& arguments, const std::string& model,
-                  const std::string& utc_date, std::string& request, std::string& error);
+                  const std::string& time_prefix, std::string& request, std::string& error);
 std::string error_result(const std::string& error);
 // Returns JSON {ok, answer, sources:[{title,url}]} or {ok:false,error}.
 std::string parse_response(const std::string& body);

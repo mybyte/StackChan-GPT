@@ -132,6 +132,12 @@ target_include_directories(openai_web_search_test PRIVATE ../main/hal "${CJSON_D
 target_compile_features(openai_web_search_test PRIVATE cxx_std_17)
 add_test(NAME openai_web_search_test COMMAND $<TARGET_FILE:openai_web_search_test>)
 
+add_executable(openai_prompt_test openai_prompt_test.cpp
+    ../main/hal/openai_prompt.cpp "${CJSON_DIR}/cJSON.c")
+target_include_directories(openai_prompt_test PRIVATE ../main/hal "${CJSON_DIR}")
+target_compile_features(openai_prompt_test PRIVATE cxx_std_17)
+add_test(NAME openai_prompt_test COMMAND openai_prompt_test)
+
 if(MBEDTLS_SOURCE_DIR)
     add_library(backup_test_support STATIC
         ../main/hal/admin_security.cpp ../main/hal/backup_cipher.cpp
