@@ -10,6 +10,7 @@
 #include "openai_web_search.h"
 #include "openai_config.h"
 #include "robot_dance.h"
+#include "wake_phrase.h"
 #include "hal.h"
 #include "board/hal_bridge.h"
 
@@ -51,6 +52,8 @@ constexpr int kNoSpeechTimeoutMs     = 10000; // 10s active listening window bef
 constexpr size_t kMaxHistoryTurns  = 8;                       // 4 user + 4 assistant turns
 constexpr int kHttpTimeoutMs       = 35000;
 constexpr int kHttpReadPollMs      = 500;
+constexpr int64_t kWakeConfirmDeadlineUs = 4500000;
+constexpr int64_t kWakeRequestIntervalUs = 3000000;
 constexpr int kMaxToolRounds       = 3;
 
 constexpr int kLiveConnectTimeoutMs  = 10000;
@@ -347,11 +350,11 @@ esp_http_client_handle_t create_https_post(const std::string& url, std::string& 
     return client;
 }
 
-template <typename Read>
-auto read_until_ready(const std::atomic<bool>& cancelled, int timeout_ms, Read read)
+template <typename Cancelled, typename Read>
+auto read_until_ready(Cancelled cancelled, int timeout_ms, Read read)
 {
     const auto deadline = esp_timer_get_time() + static_cast<int64_t>(timeout_ms) * 1000;
-    while (!cancelled.load()) {
+    while (!cancelled()) {
         const auto result = read();
         if (result != -ESP_ERR_HTTP_EAGAIN || esp_timer_get_time() >= deadline) {
             return result;
@@ -389,7 +392,8 @@ bool perform_http_json_post(const std::string& url, const std::string& api_key, 
 
     // Keep the normal server timeout, but poll so the worker can leave on cancellation.
     esp_http_client_set_timeout_ms(client, kHttpReadPollMs);
-    if (read_until_ready(cancelled, timeout_ms, [&]() { return esp_http_client_fetch_headers(client); }) < 0) {
+    const auto is_cancelled = [&cancelled]() { return cancelled.load(); };
+    if (read_until_ready(is_cancelled, timeout_ms, [&]() { return esp_http_client_fetch_headers(client); }) < 0) {
         out_error = "HTTP response headers unavailable";
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
@@ -400,7 +404,7 @@ bool perform_http_json_post(const std::string& url, const std::string& api_key, 
     response_body.clear();
     char buf[1024];
     while (true) {
-        int r = read_until_ready(cancelled, timeout_ms, [&]() { return esp_http_client_read(client, buf, sizeof(buf)); });
+        int r = read_until_ready(is_cancelled, timeout_ms, [&]() { return esp_http_client_read(client, buf, sizeof(buf)); });
         if (r < 0) {
             out_error = "HTTP read error";
             esp_http_client_close(client);
@@ -466,13 +470,18 @@ OpenaiProtocol::OpenaiProtocol()
 OpenaiProtocol::~OpenaiProtocol()
 {
     abort_requested_ = true;
+    worker_stopping_ = true;
     if (worker_events_) {
         xEventGroupSetBits(worker_events_, kEventStopWorker | kEventLiveResponseDone);
     }
     if (worker_task_) {
-        for (int i = 0; i < 50 && worker_task_ != nullptr; ++i) {
+        // An HTTPS operation may still be unwinding. Wait until the worker has
+        // stopped using its statically allocated stack before freeing it.
+        while (eTaskGetState(worker_task_) != eSuspended) {
             vTaskDelay(pdMS_TO_TICKS(20));
         }
+        vTaskDelete(worker_task_);
+        worker_task_ = nullptr;
     }
     CloseLiveWebSocket();
     if (worker_task_stack_) {
@@ -510,8 +519,7 @@ bool OpenaiProtocol::Start()
                 [](void* arg) {
                     auto* self = static_cast<OpenaiProtocol*>(arg);
                     self->WorkerLoop();
-                    self->worker_task_ = nullptr;
-                    vTaskDelete(nullptr);
+                    vTaskSuspend(nullptr);  // The protocol owner deletes the suspended task.
                 },
                 "openai_worker", kWorkerStackSize, this, 4, worker_task_stack_, worker_task_buffer_, 1);
         }
@@ -859,12 +867,54 @@ void OpenaiProtocol::EmitEmotion(const std::string& emotion)
     cJSON_Delete(root);
 }
 
+bool OpenaiProtocol::ConfirmWakeWord(std::string phrase, std::vector<int16_t> pcm,
+                                     std::function<bool()> is_current, std::function<void(bool)> on_result)
+{
+    if (pcm.empty() || !worker_task_ || !hal_openai::has_api_key()) return false;
+    const auto now = esp_timer_get_time();
+    {
+        std::lock_guard<std::mutex> lock(audio_mutex_);
+        if (wake_candidate_ || now < next_wake_request_us_) return false;
+        wake_candidate_.emplace(WakeCandidate{std::move(phrase), std::move(pcm), now + kWakeConfirmDeadlineUs,
+                                              std::move(is_current), std::move(on_result)});
+    }
+    xEventGroupSetBits(worker_events_, kEventConfirmWakeWord);
+    return true;
+}
+
+void OpenaiProtocol::ProcessWakeCandidate()
+{
+    auto candidate = [this]() {
+        std::lock_guard<std::mutex> lock(audio_mutex_);
+        // Keep the slot occupied while the worker is transcribing this clip.
+        return std::move(*wake_candidate_);
+    }();
+    std::string transcript;
+    std::string error;
+    bool confirmed = false;
+    const auto now = esp_timer_get_time();
+    if (now < candidate.deadline_us && candidate.is_current() && !robot_dance::is_active()) {
+        {
+            std::lock_guard<std::mutex> lock(audio_mutex_);
+            next_wake_request_us_ = now + kWakeRequestIntervalUs;
+        }
+        confirmed = TranscribeWav(candidate.pcm, transcript, error, &candidate) &&
+                    wake_phrase::matches(transcript, candidate.phrase);
+        ESP_LOGI(TAG, "Wake word confirmation: %s", confirmed ? "accepted" : "rejected");
+    }
+    {
+        std::lock_guard<std::mutex> lock(audio_mutex_);
+        wake_candidate_.reset();
+    }
+    if (!worker_stopping_.load()) candidate.on_result(confirmed);
+}
+
 void OpenaiProtocol::WorkerLoop()
 {
     while (true) {
         EventBits_t bits = xEventGroupWaitBits(
-            worker_events_, kEventProcessUtterance | kEventStopWorker | kEventCloseLiveWs, pdTRUE, pdFALSE,
-            portMAX_DELAY);
+            worker_events_, kEventProcessUtterance | kEventStopWorker | kEventCloseLiveWs | kEventConfirmWakeWord,
+            pdTRUE, pdFALSE, portMAX_DELAY);
         if (bits & kEventStopWorker) {
             break;
         }
@@ -889,6 +939,9 @@ void OpenaiProtocol::WorkerLoop()
         }
         if ((!channel_opened_.load() || discard_response_.load()) && live_ws_) {
             CloseLiveWebSocket();
+        }
+        if (bits & kEventConfirmWakeWord) {
+            ProcessWakeCandidate();
         }
     }
 }
@@ -1919,9 +1972,18 @@ std::string OpenaiProtocol::SearchWebWithOpenai(const std::string& arguments)
     return result;
 }
 
-bool OpenaiProtocol::TranscribeWav(const std::vector<int16_t>& pcm, std::string& out_text, std::string& out_error)
+bool OpenaiProtocol::TranscribeWav(const std::vector<int16_t>& pcm, std::string& out_text, std::string& out_error,
+                                   const WakeCandidate* wake_candidate)
 {
-    if (live_ws_) {
+    const auto cancelled = [this, wake_candidate]() {
+        return wake_candidate ? worker_stopping_.load() || !wake_candidate->is_current() || robot_dance::is_active()
+                              : abort_requested_.load();
+    };
+    const auto time_left_ms = [wake_candidate]() {
+        if (!wake_candidate) return kHttpTimeoutMs;
+        return static_cast<int>(std::max<int64_t>(0, (wake_candidate->deadline_us - esp_timer_get_time()) / 1000));
+    };
+    if (!wake_candidate && live_ws_) {
         CloseLiveWebSocket();
     }
 
@@ -1952,14 +2014,15 @@ bool OpenaiProtocol::TranscribeWav(const std::vector<int16_t>& pcm, std::string&
     int status = -1;
     std::string resp;
 
-    for (int attempt = 0; attempt < 2 && !abort_requested_.load(); ++attempt) {
+    const int max_attempts = wake_candidate ? 1 : 2;
+    for (int attempt = 0; attempt < max_attempts && !cancelled() && time_left_ms() > 0; ++attempt) {
         if (attempt > 0) {
             ESP_LOGW(TAG, "Retrying Whisper STT request (attempt %d, free internal SRAM=%u)...", attempt + 1,
                      static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
             vTaskDelay(pdMS_TO_TICKS(200));
         }
 
-        auto* client = create_https_post(url, out_error, kHttpTimeoutMs);
+        auto* client = create_https_post(url, out_error, std::max(1, time_left_ms()));
         if (!client) continue;
 
         esp_http_client_set_header(client, "Authorization", auth_hdr.c_str());
@@ -1974,8 +2037,9 @@ bool OpenaiProtocol::TranscribeWav(const std::vector<int16_t>& pcm, std::string&
 
         auto write_all = [&](const char* data, size_t len) -> bool {
             size_t sent = 0;
-            while (sent < len && !abort_requested_.load()) {
+            while (sent < len && !cancelled() && time_left_ms() > 0) {
                 size_t chunk = std::min<size_t>(4096, len - sent);
+                if (wake_candidate) esp_http_client_set_timeout_ms(client, std::max(1, time_left_ms()));
                 int w        = esp_http_client_write(client, data + sent, chunk);
                 if (w <= 0) return false;
                 sent += w;
@@ -1996,14 +2060,14 @@ bool OpenaiProtocol::TranscribeWav(const std::vector<int16_t>& pcm, std::string&
         }
 
         esp_http_client_set_timeout_ms(client, kHttpReadPollMs);
-        const int64_t hdr_ret = read_until_ready(abort_requested_, kHttpTimeoutMs,
+        const int64_t hdr_ret = read_until_ready(cancelled, time_left_ms(),
                                                  [&]() { return esp_http_client_fetch_headers(client); });
         status          = esp_http_client_get_status_code(client);
 
         resp.clear();
         char buf[512];
-        while (hdr_ret >= 0) {
-            int r = read_until_ready(abort_requested_, kHttpTimeoutMs,
+        while (hdr_ret >= 0 && time_left_ms() > 0) {
+            int r = read_until_ready(cancelled, time_left_ms(),
                                      [&]() { return esp_http_client_read(client, buf, sizeof(buf)); });
             if (r <= 0) break;
             if (resp.size() + r < 16384) resp.append(buf, r);
@@ -2020,8 +2084,8 @@ bool OpenaiProtocol::TranscribeWav(const std::vector<int16_t>& pcm, std::string&
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
     }
 
-    if (abort_requested_.load()) return false;
-    ESP_LOGI(TAG, "Whisper HTTP status=%d, body=%s", status, resp.c_str());
+    if (cancelled() || time_left_ms() == 0) return false;
+    if (!wake_candidate) ESP_LOGI(TAG, "Whisper HTTP status=%d, body=%s", status, resp.c_str());
 
     if (status < 200 || status >= 300) {
         out_error   = "STT HTTP " + std::to_string(status);
@@ -2311,7 +2375,8 @@ bool OpenaiProtocol::StreamTtsAudio(const std::string& text, std::string& out_er
     }
 
     esp_http_client_set_timeout_ms(client, kHttpReadPollMs);
-    if (read_until_ready(abort_requested_, kHttpTimeoutMs, [&]() { return esp_http_client_fetch_headers(client); }) < 0) {
+    const auto cancelled = [this]() { return abort_requested_.load(); };
+    if (read_until_ready(cancelled, kHttpTimeoutMs, [&]() { return esp_http_client_fetch_headers(client); }) < 0) {
         out_error = "TTS response headers unavailable";
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
@@ -2336,7 +2401,7 @@ bool OpenaiProtocol::StreamTtsAudio(const std::string& text, std::string& out_er
     size_t pcm_chunks   = 0;
     bool read_failed    = false;
     while (!abort_requested_.load()) {
-        int r = read_until_ready(abort_requested_, kHttpTimeoutMs, [&]() {
+        int r = read_until_ready(cancelled, kHttpTimeoutMs, [&]() {
             return esp_http_client_read(client, reinterpret_cast<char*>(buf.data()), buf.size());
         });
         if (r == 0) {

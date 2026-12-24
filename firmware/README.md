@@ -11,7 +11,7 @@ Modified M5Stack **StackChan** firmware (`ESP32-S3` / `M5Stack CoreS3`) that rep
    - Opening **`Agent.ai`** launches the OpenAI voice assistant directly on the device (`OpenaiProtocol`).
    - **No Xiaozhi activation or update checks**. The source build skips the startup check, omits the update button and ignores old OTA server addresses stored in NVS. Use [Build & Flash Instructions](#build--flash-instructions) to update the firmware. Local boot validation and rollback remain enabled.
 2. **Full OpenAI Voice & Response Pipeline**:
-   - **Wake Word & Tap-to-Talk**: Say `"Hi StackChan"` (ESP-SR WakeNet9) or tap StackChan's face to start talking.
+   - **Wake word and head tap**. Say the active wake phrase or tap StackChan's face from standby, then wait for the chime. Wake detection runs locally and confirms candidates through the configured transcription endpoint. Tap while listening or thinking to return to standby. Tap during a spoken reply to interrupt it and start listening again.
    - **Speech-to-Text (`POST /v1/audio/transcriptions`)**: Captures 16 kHz, 16-bit mono PCM from the 4-mic array (`ES7210`) with hardware AFE beamforming, echo cancellation, and VAD, and sends WAV audio to OpenAI (`whisper-1` / `gpt-4o-mini-transcribe`).
    - **Chat Completions + Tool Calling (`POST /v1/chat/completions`)**: Sends conversation history and all hardware MCP tools to OpenAI (`gpt-4o-mini` / `gpt-4o`).
    - **Low-Latency OpenAI Voice (`POST /v1/audio/speech`)**: Requests raw 24 kHz PCM from OpenAI TTS (`tts-1` or a configured compatible model) and streams it directly to the `AW88298` speaker, avoiding Ogg demuxing and Opus decoding. `GPT-Live` uses OpenAI's direct speech-to-speech PCM stream.
