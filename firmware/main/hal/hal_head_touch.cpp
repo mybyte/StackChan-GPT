@@ -32,7 +32,7 @@ static void head_touch_update_task(void* param)
                 released_samples = 0;
                 if (!pressed) {
                     pressed = true;
-                    hal_bridge::interrupt_xiaozhi_and_listen();
+                    hal_bridge::toggle_xiaozhi_listening();
                 }
             } else if (pressed && ++released_samples >= kReleaseSamples) {
                 pressed = false;

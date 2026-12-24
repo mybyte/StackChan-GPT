@@ -13,8 +13,10 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -33,6 +35,8 @@ public:
     void SendStopListening() override;
     void SendAbortSpeaking(AbortReason reason) override;
     void SendMcpMessage(const std::string& message) override;
+    bool ConfirmWakeWord(std::string phrase, std::vector<int16_t> pcm,
+                         std::function<bool()> is_current, std::function<void(bool)> on_result);
 
 protected:
     bool SendText(const std::string& text) override;
@@ -44,10 +48,19 @@ private:
         std::string content;
     };
 
+    struct WakeCandidate {
+        std::string phrase;
+        std::vector<int16_t> pcm;
+        int64_t deadline_us;
+        std::function<bool()> is_current;
+        std::function<void(bool)> on_result;
+    };
+
     static constexpr EventBits_t kEventProcessUtterance = (1 << 0);
     static constexpr EventBits_t kEventStopWorker       = (1 << 1);
     static constexpr EventBits_t kEventLiveStarted      = (1 << 2);
     static constexpr EventBits_t kEventCloseLiveWs      = (1 << 4);
+    static constexpr EventBits_t kEventConfirmWakeWord  = (1 << 5);
 
     EventGroupHandle_t worker_events_ = nullptr;
     TaskHandle_t worker_task_         = nullptr;
@@ -58,12 +71,15 @@ private:
     std::atomic<bool> listening_{false};
     std::atomic<bool> abort_requested_{false};
     std::atomic<bool> discard_response_{false};
+    std::atomic<bool> worker_stopping_{false};
     std::atomic<ListeningMode> listening_mode_{kListeningModeAutoStop};
 
     mutable std::mutex audio_mutex_;
     std::deque<std::vector<int16_t>> preroll_frames_;
     std::vector<int16_t> utterance_pcm_;
     std::vector<int16_t> ready_pcm_;
+    std::optional<WakeCandidate> wake_candidate_;
+    int64_t next_wake_request_us_ = 0;
     bool speech_detected_ = false;
     int speech_ms_        = 0;
     int silence_ms_       = 0;
@@ -89,6 +105,7 @@ private:
     std::vector<int16_t> live_pre_onset_pcm_;
 
     void WorkerLoop();
+    void ProcessWakeCandidate();
     void StartCapture(ListeningMode mode, bool resume_turn);
     void ProcessUtterance(std::vector<int16_t>&& pcm);
     void EmitJsonString(const std::string& json_str);
@@ -104,7 +121,8 @@ private:
     std::string ExecuteLocalMcpTool(const std::string& mcp_tool_name, const std::string& args_str);
     cJSON* BuildMcpToolsForOpenai(bool flat_realtime_format);
 
-    bool TranscribeWav(const std::vector<int16_t>& pcm, std::string& out_text, std::string& out_error);
+    bool TranscribeWav(const std::vector<int16_t>& pcm, std::string& out_text, std::string& out_error,
+                       const WakeCandidate* wake_candidate = nullptr);
     bool RunChatCompletionWithTools(const std::string& user_text, std::string& out_reply, std::string& out_emotion,
                                     std::string& out_error);
     bool StreamTtsAudio(const std::string& text, std::string& out_error);

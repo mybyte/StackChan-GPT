@@ -54,6 +54,11 @@ target_include_directories(wake_noise_test PRIVATE ../main)
 target_compile_features(wake_noise_test PRIVATE cxx_std_17)
 add_test(NAME wake_noise_test COMMAND $<TARGET_FILE:wake_noise_test>)
 
+add_executable(wake_phrase_test wake_phrase_test.cpp)
+target_include_directories(wake_phrase_test PRIVATE ../main)
+target_compile_features(wake_phrase_test PRIVATE cxx_std_17)
+add_test(NAME wake_phrase_test COMMAND $<TARGET_FILE:wake_phrase_test>)
+
 add_executable(wake_replay wake_replay.cpp ../main/hal/local_wake.cpp)
 target_include_directories(wake_replay PRIVATE ../main)
 target_compile_features(wake_replay PRIVATE cxx_std_17)

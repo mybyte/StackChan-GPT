@@ -1,0 +1,72 @@
+diff --git a/main/application.cc b/main/application.cc
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -567,9 +567,10 @@
+ 
+     protocol_->OnAudioChannelClosed([this, &board]() {
+         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+         Schedule([this]() {
+-            if (protocol_ && protocol_->IsAudioChannelOpened()) {
++            if (GetDeviceState() == kDeviceStateConnecting ||
++                (protocol_ && protocol_->IsAudioChannelOpened())) {
+                 return;
+             }
+             auto display = Board::GetInstance().GetDisplay();
+             display->SetChatMessage("system", "");
+@@ -1142,30 +1143,37 @@
+         protocol_->SendAbortSpeaking(reason);
+     }
+ }
+ 
+-void Application::InterruptAndListen() {
++void Application::ToggleListening() {
+     Schedule([this]() {
+         const auto state = GetDeviceState();
+         if (!protocol_ || (state != kDeviceStateIdle && state != kDeviceStateListening &&
+                            state != kDeviceStateSpeaking)) {
+             return;
+         }
+ 
+         AbortSpeaking(kAbortReasonUserInterrupt);
+         ++response_generation_;
+         audio_service_.ResetDecoder();
+         while (audio_service_.PopPacketFromSendQueue()) {}
++
++        // The device stays in Listening while it processes a captured utterance.
++        if (state == kDeviceStateListening) {
++            play_popup_on_listening_ = false;
++            // Closing the channel discards the partial utterance and any pending reply.
++            protocol_->CloseAudioChannel();
++            SetDeviceState(kDeviceStateIdle);
++            return;
++        }
++
+         Board::GetInstance().GetDisplay()->ClearChatMessages();
+         play_popup_on_listening_ = true;
+ 
+         if (!protocol_->IsAudioChannelOpened()) {
+             SetDeviceState(kDeviceStateIdle);
+             SetDeviceState(kDeviceStateConnecting);
+             Schedule([this]() { ContinueOpenAudioChannel(kListeningModeAutoStop); });
+         } else {
+             SetListeningMode(kListeningModeAutoStop);
+-            if (state == kDeviceStateListening) {
+-                HandleStateChangedEvent();  // A transition to the same state is a no-op.
+-            }
+         }
+     });
+ }
+diff --git a/main/application.h b/main/application.h
+--- a/main/application.h
++++ b/main/application.h
+@@ -89,9 +89,9 @@
+     void Alert(const char* status, const char* message, const char* emotion = "", const std::string_view& sound = "");
+     void DismissAlert();
+ 
+     void AbortSpeaking(AbortReason reason);
+-    void InterruptAndListen();
++    void ToggleListening();
+     void ScheduleResponseUpdate(std::function<void()>&& callback);
+ 
+     /**
+      * Toggle chat state (event-based, thread-safe)

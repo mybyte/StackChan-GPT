@@ -273,9 +273,10 @@ bool Detector::feed(const int16_t* pcm, size_t count)
         samples_ = 0;
         float score;
         if (!(cnn_ ? cnn_step(score) : rbf_step(score))) continue;
-        // Compensating the mic noise also raises scores for sound-alikes.
-        // Require an extra two logits on filtered frames, still twice in a row.
-        const float threshold = model_.threshold + (noise_.active() ? 2.0f : 0.0f);
+        // The network pass confirms candidates, so let the CNN nominate slightly
+        // weaker matches. Compensated microphone noise still raises the cutoff.
+        const float candidate_threshold = cnn_ ? std::max(0.05f, model_.threshold - 0.5f) : model_.threshold;
+        const float threshold = candidate_threshold + (noise_.active() ? 2.0f : 0.0f);
         const bool hit = score >= threshold;
         if (hit && previous_hit_) {
             reset();
