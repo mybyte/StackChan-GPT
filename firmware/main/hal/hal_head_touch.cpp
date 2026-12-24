@@ -6,19 +6,18 @@
 #include "hal.h"
 #include "drivers/Si12T/Si12T.h"
 #include "board/hal_bridge.h"
+#include "head_touch_debounce.h"
 #include <mooncake_log.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
 static const std::string_view _tag = "HAL-HeadTouch";
 static constexpr int kPollIntervalMs = 25;
-static constexpr int kReleaseSamples = 3;
 
 static void head_touch_update_task(void* param)
 {
     auto sensor = static_cast<si12t_handle_t>(param);
-    bool pressed = false;
-    int released_samples = 0;
+    HeadTouchDebounce debounce;
     vTaskDelay(pdMS_TO_TICKS(200));
 
     while (true) {
@@ -28,15 +27,12 @@ static void head_touch_update_task(void* param)
             si12t_parse_touch_result_to(reading, intensity);
             const bool touched = intensity[0] || intensity[1] || intensity[2];
 
-            if (touched) {
-                released_samples = 0;
-                if (!pressed) {
-                    pressed = true;
-                    hal_bridge::toggle_xiaozhi_listening();
-                }
-            } else if (pressed && ++released_samples >= kReleaseSamples) {
-                pressed = false;
+            if (debounce.update(touched)) {
+                mclog::tagInfo(_tag, "Head touch confirmed");
+                hal_bridge::toggle_xiaozhi_listening();
             }
+        } else {
+            debounce.read_failed();
         }
         vTaskDelay(pdMS_TO_TICKS(kPollIntervalMs));
     }

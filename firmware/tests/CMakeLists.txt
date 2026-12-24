@@ -4,6 +4,11 @@ project(stackchan_firmware_tests LANGUAGES C CXX)
 
 enable_testing()
 
+add_executable(head_touch_debounce_test head_touch_debounce_test.cpp)
+target_include_directories(head_touch_debounce_test PRIVATE ../main)
+target_compile_features(head_touch_debounce_test PRIVATE cxx_std_17)
+add_test(NAME head_touch_debounce_test COMMAND head_touch_debounce_test)
+
 add_executable(avatar_pack_test avatar_pack_test.cpp ../main/stackchan/avatar/skins/sd/pack.cpp)
 target_include_directories(avatar_pack_test PRIVATE ../main)
 target_compile_features(avatar_pack_test PRIVATE cxx_std_17)
