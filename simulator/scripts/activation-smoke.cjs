@@ -196,7 +196,21 @@ module.exports = async function activationSmoke({
   assert.equal(settings.destination, url);
   mark('Wake provider switching, write-only key and destination isolation verified');
 
+  const config = await success('/api/config');
+  const ttsBaseUrl = 'https://speech-fixture.invalid:9443/v1';
+  assert.equal(config.ttsBaseUrl, '');
+  assert.equal((await send('/api/config', {ttsBaseUrl:'http://speech-fixture.invalid/v1'})).code, 400);
+  await success('/api/config', {ttsBaseUrl:ttsBaseUrl + '/'});
+  await success('/api/config', {ttsVoice:'nova'}); // Older clients omit the optional speech URL.
   await powerCycle();
+  const restored = await success('/api/config');
+  assert.equal(restored.ttsBaseUrl, ttsBaseUrl);
+  assert.equal(restored.baseUrl, config.baseUrl);
+  assert.equal(restored.sttModel, config.sttModel);
+  await success('/api/config', {ttsBaseUrl:''});
+  assert.equal((await success('/api/config')).ttsBaseUrl, '');
+  mark('Separate HTTPS speech service survived restart and cleared without changing chat or transcription');
+
   const saved = await success(activation);
   assert.equal(saved.saved.sensitivity, 75);
   assert.equal(saved.saved.gateDb, -2);

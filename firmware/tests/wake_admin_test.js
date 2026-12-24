@@ -95,6 +95,22 @@ async function openForm(enabled = true, firmwareMaxBytes = 0x4f0000) {
   return {elements, uploads, prompts, settings, firmware, activation, select, submit, save};
 }
 
+test('saves and clears a separate HTTPS speech service without changing chat', async () => {
+  const {elements, settings, save} = await openForm();
+  elements.apiKey.value = '';
+  elements.ttsBaseUrl.value = 'http://example.test/v1';
+  await save(elements.cfgForm);
+  assert.equal(settings.length, 0);
+  elements.ttsBaseUrl.value = 'https://speech.example.test:9443/v1';
+  await save(elements.cfgForm);
+  const config = JSON.parse(settings[0].body);
+  assert.equal(config.baseUrl, 'https://example.test/v1');
+  assert.equal(config.ttsBaseUrl, 'https://speech.example.test:9443/v1');
+  elements.ttsBaseUrl.value = '';
+  await save(elements.cfgForm);
+  assert.equal(JSON.parse(settings[1].body).ttsBaseUrl, '');
+});
+
 test('previews tuning and keeps the separate provider and manual test on their own routes', async () => {
   const {elements, activation, save} = await openForm();
   elements.activationPanel.open = true;

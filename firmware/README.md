@@ -59,6 +59,16 @@ Port 80 only returns an [HTTP 308 redirect](https://developer.mozilla.org/en-US/
 
 API clients must use the verified HTTPS connection and keep the secure session cookie from `POST /api/login` (JSON field `password`). Every POST requires `X-StackChan: 1`. Use `Content-Type: application/json` for JSON requests, including an empty JSON object for `/api/logout` or `/api/test_hardware`. The wake model and system prompt have separate upload endpoints.
 
+### Streaming speech
+
+For HTTP chat, StackChan waits for the final answer after tool calls, removes the avatar emotion tag and sends **one request containing the entire reply** to `/audio/speech`. This gives the voice model context across sentences. The speaker starts after two 60 ms PCM frames, or sooner if a short stream ends. The rest of the audio downloads during playback. The 120 ms target measures audio duration. Startup also depends on how quickly the server releases the first samples.
+
+Leave **Speech base URL** blank to use the normal OpenAI endpoint and key. For a separate, keyless speech service, enter its HTTPS base, such as `https://speech.example.com/v1`, set **TTS Model** and **TTS Voice**, and save. StackChan appends `/audio/speech` itself. The separate service receives reply text, the model and the voice. The chat API key stays with the main endpoint. API clients can set or clear `ttsBaseUrl` through `/api/config`.
+
+The speech service must accept `response_format: "pcm"` and `stream_format: "audio"` and return raw, signed 16-bit little-endian mono PCM at 24 kHz. Disable response buffering on any proxy. The 48-frame speaker queue limits playback buffering to about 2.9 seconds. A head tap cancels the download and clears playback.
+
+Live and Realtime models keep their own audio streams. A text-only fallback uses the same full-reply speech request.
+
 ### Local wake word
 
 To train a custom phrase with your own microphone or saved clips, open [Wake Studio](wakeword/README.md). On Windows, double-click `Wake Studio.cmd` in this folder.

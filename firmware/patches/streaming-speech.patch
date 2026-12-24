@@ -1,0 +1,71 @@
+diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
+index 4da08db..9491525 100644
+--- a/main/audio/audio_service.cc
++++ b/main/audio/audio_service.cc
+@@ -371,18 +371,21 @@ void AudioService::AudioOutputTask() {
+             if (service_stopped_.load()) {
+                 break;
+             }
+-            // Pre-buffer ~700 ms of actual PCM samples (16800 samples @ 24 kHz) or until the
+-            // stream finishes downloading so initial Wi-Fi/TLS bursts never underrun I2S DMA.
+-            constexpr size_t kPrebufferSamples = 16800;
+-            audio_queue_cv_.wait_for(lock, std::chrono::milliseconds(750), [this]() {
+-                return service_stopped_.load() ||
+-                       GetQueuedPlaybackSamplesLocked() >= kPrebufferSamples ||
++            if (audio_playback_queue_.empty()) continue;  // Interrupted while enabling the codec.
++            // HTTP speech arrives in bursts. Start after two 60 ms frames, keeping
++            // the existing jitter buffer for Realtime, media and system sounds.
++            const bool speech = audio_playback_queue_.front().streaming_speech;
++            const size_t target = speech ? codec_->output_sample_rate() * 120 / 1000 : 16800;
++            const auto generation = playback_generation_;
++            audio_queue_cv_.wait_for(lock, std::chrono::milliseconds(speech ? 150 : 750), [=, this]() {
++                return service_stopped_.load() || generation != playback_generation_ ||
++                       GetQueuedPlaybackSamplesLocked() >= target ||
+                        (playback_stream_complete_ && audio_decode_queue_.empty() && !decode_in_flight_.load());
+             });
+             if (service_stopped_.load()) {
+                 break;
+             }
+-            if (audio_playback_queue_.empty()) {
++            if (generation != playback_generation_ || audio_playback_queue_.empty()) {
+                 continue;
+             }
+             playback_primed = true;
+@@ -738,7 +741,7 @@ bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> pa
+ }
+ 
+ bool AudioService::PushPcmToPlaybackQueue(std::vector<int16_t>&& pcm, int sample_rate, bool wait,
+-                                         const std::atomic<bool>* cancelled) {
++                                         const std::atomic<bool>* cancelled, bool streaming_speech) {
+     if (pcm.empty()) {
+         return true;
+     }
+@@ -771,6 +774,7 @@ bool AudioService::PushPcmToPlaybackQueue(std::vector<int16_t>&& pcm, int sample
+ 
+     AudioTask task;
+     task.type = kAudioTaskTypeDecodeToPlaybackQueue;
++    task.streaming_speech = streaming_speech;
+     task.pcm = std::move(pcm);
+ 
+     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+diff --git a/main/audio/audio_service.h b/main/audio/audio_service.h
+index c1d2d82..7c7fb7f 100644
+--- a/main/audio/audio_service.h
++++ b/main/audio/audio_service.h
+@@ -97,6 +97,7 @@ enum AudioTaskType {
+ 
+ struct AudioTask {
+     AudioTaskType type;
++    bool streaming_speech = false;
+     std::vector<int16_t> pcm;
+     uint32_t timestamp = 0;
+     uint32_t playback_id = 0;
+@@ -145,7 +146,7 @@ public:
+ 
+     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
+     bool PushPcmToPlaybackQueue(std::vector<int16_t>&& pcm, int sample_rate = 24000, bool wait = false,
+-                                const std::atomic<bool>* cancelled = nullptr);
++                                const std::atomic<bool>* cancelled = nullptr, bool streaming_speech = false);
+     void NotifyStreamComplete();
+     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
+     void PlaySound(const std::string_view& sound);

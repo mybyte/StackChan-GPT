@@ -46,7 +46,7 @@ void round_trip(const Key& key)
     source.wifi = {{"Test WLAN", "first-fixture"}, {"Second WLAN", "second-fixture"}, {"Open WLAN", ""}};
     source.activation = R"({"version":1,"credential":"wake-only-fixture","custom":true})";
     source.openai = {"api-fixture", "https://example.test/v1", "chat", "asr", "speech", "voice",
-                     "Line 1\nLine 2", "hello"};
+                     "Line 1\nLine 2", "hello", "https://speech-fixture.test/v1"};
     source.identity = std::make_unique<admin::Identity>();
     check(source.identity->generate({192, 0, 2, 1}));
     std::string json, again, before, after;
@@ -86,6 +86,7 @@ void round_trip(const Key& key)
                    field(cJSON_GetArrayItem(wifi, 0), "password")), key);
     reject(replace(json, field(tls, "private_key"), field(tls, "certificate")), key);
     reject(replace(json, field(ai, "api_key"), "unencrypted"), key);
+    reject(replace(json, field(ai, "tts_base_url"), "https://other.test/v1"), key);
     reject(replace(json, "\"api_key\"", "\"missing\""), key);
     reject(replace(json, "\"api_key\"", "\"api_key\":\"duplicate\",\"api_key\""), key);
     reject(json + "junk", key);

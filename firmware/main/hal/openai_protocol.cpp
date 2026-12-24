@@ -7,6 +7,7 @@
 #include "hal_openai.h"
 #include "openai_https.h"
 #include "openai_prompt.h"
+#include "openai_speech.h"
 #include "tls_endpoint.h"
 #include "openai_web_search.h"
 #include "openai_config.h"
@@ -1167,7 +1168,8 @@ void OpenaiProtocol::ProcessUtterance(std::vector<int16_t>&& pcm)
 
     std::string reply_text;
     std::string emotion = "happy";
-    if (!RunChatCompletionWithTools(transcript, reply_text, emotion, error_msg)) {
+    const auto cfg = hal_openai::get_config();
+    if (!RunChatCompletionWithTools(cfg, transcript, reply_text, emotion, error_msg)) {
         if (abort_requested_.load()) {
             return;
         }
@@ -1185,8 +1187,6 @@ void OpenaiProtocol::ProcessUtterance(std::vector<int16_t>&& pcm)
         return;
     }
 
-    ESP_LOGI(TAG, "StackChan (%s): \"%s\"", emotion.c_str(), reply_text.c_str());
-
     auto& audio_svc = Application::GetInstance().GetAudioService();
     {
         std::lock_guard<std::mutex> lock(audio_mutex_);
@@ -1201,7 +1201,8 @@ void OpenaiProtocol::ProcessUtterance(std::vector<int16_t>&& pcm)
     EmitTtsState("sentence_start", reply_text.c_str());
     wait_for_main_loop_drain();
 
-    if (!StreamTtsAudio(reply_text, error_msg) && !abort_requested_.load()) {
+    // Give the voice model the entire final answer. Only the returning PCM is streamed.
+    if (!StreamTtsAudio(cfg, reply_text, error_msg) && !abort_requested_.load()) {
         ESP_LOGE(TAG, "TTS failed: %s", error_msg.c_str());
     }
 
@@ -1941,7 +1942,7 @@ bool OpenaiProtocol::StreamUtteranceOverLiveWs(const std::vector<int16_t>& pcm, 
         EmitTtsState("sentence_start", assistant_text.c_str());
         wait_for_main_loop_drain();
         std::string tts_error;
-        StreamTtsAudio(assistant_text, tts_error);
+        StreamTtsAudio(hal_openai::get_config(), assistant_text, tts_error);
         int wait_ms = 0;
         while (!abort_requested_.load() && !audio_svc.IsPlaybackIdle() && wait_ms < 30000) {
             vTaskDelay(pdMS_TO_TICKS(50));
@@ -2079,7 +2080,7 @@ std::string OpenaiProtocol::ExecuteLocalMcpTool(const std::string& mcp_tool_name
 }
 
 // ---------------------------------------------------------------------------------------------
-// HTTP pipeline: Whisper STT + Chat Completions (MCP tools) + Opus streaming TTS
+// HTTP pipeline: Whisper STT + Chat Completions (MCP tools) + streaming PCM speech
 // ---------------------------------------------------------------------------------------------
 
 std::string OpenaiProtocol::SearchWebWithOpenai(const std::string& arguments)
@@ -2401,10 +2402,9 @@ std::string OpenaiProtocol::ExplainCameraPhotoWithOpenai(const std::string& ques
     return description;
 }
 
-bool OpenaiProtocol::RunChatCompletionWithTools(const std::string& user_text, std::string& out_reply,
-                                                std::string& out_emotion, std::string& out_error)
+bool OpenaiProtocol::RunChatCompletionWithTools(const OpenaiConfig_t& cfg, const std::string& user_text,
+                                                std::string& out_reply, std::string& out_emotion, std::string& out_error)
 {
-    auto cfg                = hal_openai::get_config();
     const std::string model = http_chat_model(cfg);
 
     std::string instructions;
@@ -2479,11 +2479,9 @@ bool OpenaiProtocol::RunChatCompletionWithTools(const std::string& user_text, st
         cJSON* tool_calls = message ? cJSON_GetObjectItem(message, "tool_calls") : nullptr;
         cJSON* content    = message ? cJSON_GetObjectItem(message, "content") : nullptr;
 
-        if (cJSON_IsString(content) && content->valuestring && content->valuestring[0] != '\0') {
-            final_content = content->valuestring;
-        }
-
         if (!cJSON_IsArray(tool_calls) || cJSON_GetArraySize(tool_calls) == 0) {
+            // Text alongside intermediate tool calls is not part of the spoken answer.
+            if (cJSON_IsString(content) && content->valuestring) final_content = content->valuestring;
             cJSON_Delete(resp);
             break;
         }
@@ -2504,7 +2502,7 @@ bool OpenaiProtocol::RunChatCompletionWithTools(const std::string& user_text, st
             std::string mcp_tool_name = openai_name_to_mcp(fn_name->valuestring);
             std::string args_str      = (cJSON_IsString(fn_args) && fn_args->valuestring) ? fn_args->valuestring : "{}";
 
-            ESP_LOGI(TAG, "Executing OpenAI tool call: %s(%s)", mcp_tool_name.c_str(), args_str.c_str());
+            ESP_LOGI(TAG, "Executing OpenAI tool call: %s", mcp_tool_name.c_str());
             std::string tool_output = ExecuteLocalMcpTool(mcp_tool_name, args_str);
 
             cJSON* tool_msg = cJSON_CreateObject();
@@ -2540,48 +2538,36 @@ bool OpenaiProtocol::RunChatCompletionWithTools(const std::string& user_text, st
     return true;
 }
 
-bool OpenaiProtocol::StreamTtsAudio(const std::string& text, std::string& out_error)
+bool OpenaiProtocol::StreamTtsAudio(const OpenaiConfig_t& cfg, const std::string& text, std::string& out_error)
 {
     if (abort_requested_.load()) return false;
     if (text.empty()) return true;
 
-    auto cfg              = hal_openai::get_config();
-    const std::string url = cfg.baseUrl + "/audio/speech";
-
-    std::string tts_model = cfg.ttsModel;
-    if (tts_model == "tts-1" && (cfg.ttsVoice == "marin" || cfg.ttsVoice == "cedar")) {
-        tts_model = "gpt-4o-mini-tts";
+    const auto request_start = esp_timer_get_time();
+    openai_speech::Request request;
+    if (!openai_speech::make_request(cfg, text, request)) {
+        out_error = "Failed to prepare TTS request";
+        return false;
     }
-
-    cJSON* req = cJSON_CreateObject();
-    cJSON_AddStringToObject(req, "model", tts_model.c_str());
-    cJSON_AddStringToObject(req, "input", text.c_str());
-    cJSON_AddStringToObject(req, "voice", cfg.ttsVoice.c_str());
-    // OpenAI recommends raw PCM for the fastest streaming response. PCM also
-    // avoids Ogg parsing and Opus decoding on the ESP32-S3. The Speech API
-    // returns 24 kHz, 16-bit signed little-endian mono samples.
-    cJSON_AddStringToObject(req, "response_format", "pcm");
-    cJSON_AddStringToObject(req, "stream_format", "audio");
-
-    std::string req_body = json_to_string(req);
-    cJSON_Delete(req);
-
-    auto* client = create_https_post(url, out_error, kHttpTimeoutMs, 8192, 1024);
+    auto* client = create_https_post(request.url, out_error, kHttpTimeoutMs, 8192, 1024);
     if (!client) return false;
 
-    std::string auth_hdr = "Bearer " + cfg.apiKey;
-    esp_http_client_set_header(client, "Authorization", auth_hdr.c_str());
+    if (request.use_api_key) {
+        std::string auth_hdr = "Bearer " + cfg.apiKey;
+        esp_http_client_set_header(client, "Authorization", auth_hdr.c_str());
+    }
     esp_http_client_set_header(client, "Content-Type", "application/json");
     esp_http_client_set_header(client, "Accept", "application/octet-stream");
 
-    esp_err_t err = esp_http_client_open(client, req_body.size());
+    esp_err_t err = esp_http_client_open(client, request.body.size());
     if (err != ESP_OK) {
         out_error = std::string("TTS connect failed: ") + esp_err_to_name(err);
         esp_http_client_cleanup(client);
         return false;
     }
 
-    if (esp_http_client_write(client, req_body.data(), req_body.size()) <= 0) {
+    if (abort_requested_ ||
+        esp_http_client_write(client, request.body.data(), request.body.size()) != static_cast<int>(request.body.size())) {
         out_error = "TTS request write failed";
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
@@ -2607,69 +2593,32 @@ bool OpenaiProtocol::StreamTtsAudio(const std::string& text, std::string& out_er
 
     auto& audio_svc = Application::GetInstance().GetAudioService();
     constexpr size_t kPcmSamplesPerChunk = kLiveSampleRate * kFrameDurationMs / 1000;  // 60 ms
-    constexpr size_t kPcmBytesPerChunk   = kPcmSamplesPerChunk * sizeof(int16_t);
-    std::vector<uint8_t> buf(4096);
-    std::vector<uint8_t> pending_pcm;
-    pending_pcm.reserve(kPcmBytesPerChunk + buf.size());
     size_t total_bytes = 0;
-    size_t pcm_chunks   = 0;
-    bool read_failed    = false;
-    while (!abort_requested_.load()) {
-        int r = read_until_ready(cancelled, kHttpTimeoutMs, [&]() {
-            return esp_http_client_read(client, reinterpret_cast<char*>(buf.data()), buf.size());
+    size_t pcm_chunks = 0;
+    const bool success = openai_speech::pump_pcm(kPcmSamplesPerChunk, [&](char* data, size_t capacity) {
+        int n = read_until_ready(cancelled, kHttpTimeoutMs, [&]() {
+            return esp_http_client_read(client, data, capacity);
         });
-        if (r == 0) {
-            break;
+        if (n < 0) out_error = "TTS stream read failed";
+        return n;
+    }, [&](std::vector<int16_t>&& pcm) {
+        total_bytes += pcm.size() * sizeof(int16_t);
+        if (!audio_svc.PushPcmToPlaybackQueue(std::move(pcm), kLiveSampleRate, true, &abort_requested_, true)) {
+            out_error = "TTS PCM playback queue stopped";
+            return false;
         }
-        if (r < 0) {
-            out_error  = std::string("TTS stream read failed: ") + esp_err_to_name(static_cast<esp_err_t>(r));
-            read_failed = true;
-            break;
+        if (++pcm_chunks == 2 && total_bytes >= 2 * kPcmSamplesPerChunk * sizeof(int16_t)) {
+            ESP_LOGI(TAG, "First 120 ms of speech queued in %u ms",
+                     static_cast<unsigned>((esp_timer_get_time() - request_start) / 1000));
         }
-        total_bytes += r;
-        pending_pcm.insert(pending_pcm.end(), buf.begin(), buf.begin() + r);
-
-        size_t consumed = 0;
-        while (pending_pcm.size() - consumed >= kPcmBytesPerChunk) {
-            std::vector<int16_t> pcm(kPcmSamplesPerChunk);
-            std::memcpy(pcm.data(), pending_pcm.data() + consumed, kPcmBytesPerChunk);
-            if (!audio_svc.PushPcmToPlaybackQueue(std::move(pcm), kLiveSampleRate, true, &abort_requested_)) {
-                out_error  = "TTS PCM playback queue stopped";
-                read_failed = true;
-                break;
-            }
-            consumed += kPcmBytesPerChunk;
-            ++pcm_chunks;
-        }
-        if (consumed > 0) {
-            pending_pcm.erase(pending_pcm.begin(), pending_pcm.begin() + consumed);
-        }
-        if (read_failed) {
-            break;
-        }
-    }
-
-    // Flush the final partial frame. Ignore one impossible trailing byte rather
-    // than reading beyond the final complete little-endian PCM sample.
-    const size_t tail_bytes = pending_pcm.size() & ~size_t{1};
-    if (!read_failed && !abort_requested_.load() && tail_bytes > 0) {
-        std::vector<int16_t> pcm(tail_bytes / sizeof(int16_t));
-        std::memcpy(pcm.data(), pending_pcm.data(), tail_bytes);
-        if (!audio_svc.PushPcmToPlaybackQueue(std::move(pcm), kLiveSampleRate, true, &abort_requested_)) {
-            out_error  = "TTS PCM tail queue stopped";
-            read_failed = true;
-        } else {
-            ++pcm_chunks;
-        }
-    }
-    if (!discard_response_.load()) {
-        audio_svc.NotifyStreamComplete();
-    }
-
-    ESP_LOGI(TAG, "OpenAI PCM voice stream complete: %u bytes, %u chunks",
+        return true;
+    });
+    if (!discard_response_.load()) audio_svc.NotifyStreamComplete();
+    ESP_LOGI(TAG, "Speech stream received: %u bytes, %u chunks",
              static_cast<unsigned>(total_bytes), static_cast<unsigned>(pcm_chunks));
 
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
-    return !read_failed;
+    if (success && !pcm_chunks) out_error = "TTS returned no audio";
+    return success && pcm_chunks && !abort_requested_;
 }

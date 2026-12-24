@@ -341,6 +341,9 @@ inline constexpr auto kWebPortalHtml = admin_page(kAdminHead, R"html(
           <input type="text" id="ttsModel" placeholder="tts-1">
         </div>
       </div>
+      <label for="ttsBaseUrl">Speech base URL (optional)</label>
+      <input type="url" id="ttsBaseUrl" placeholder="https://speech.example.com/v1" pattern="https://.+">
+      <p class="sub">Leave blank to use the OpenAI base URL. A separate service receives reply text without the OpenAI API key.</p>
       <button id="save" type="submit" class="btn-primary">Save OpenAI Configuration</button>
     </fieldset>
     </form>
@@ -403,7 +406,7 @@ inline constexpr auto kWebPortalHtml = admin_page(kAdminHead, R"html(
   </div>
 </div>
 <script>
-const fields = ['wakeWord', 'baseUrl', 'chatModel', 'ttsVoice', 'sttModel', 'ttsModel'];
+const fields = ['wakeWord', 'baseUrl', 'chatModel', 'ttsVoice', 'sttModel', 'ttsModel', 'ttsBaseUrl'];
 let nvsRequest = 0;
 async function refreshNvs() {
   const current = ++nvsRequest;
@@ -585,9 +588,11 @@ byId('cfgForm').addEventListener('submit', event => {
   run('save', 'status', async () => {
     const payload = {apiKey:byId('apiKey').value.trim()};
     for (const id of fields) payload[id] = byId(id).value.trim();
-    const url = new URL(payload.baseUrl);
-    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
-      throw Error('Enter an HTTPS base URL without credentials, a query or a fragment.');
+    for (const base of [payload.baseUrl, payload.ttsBaseUrl].filter(Boolean)) {
+      const url = new URL(base);
+      if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
+        throw Error('Enter an HTTPS base URL without credentials, a query or a fragment.');
+      }
     }
     const result = await request('/api/config', payload);
     byId('apiKey').value = '';

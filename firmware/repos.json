@@ -18,7 +18,7 @@
         "url": "https://github.com/78/xiaozhi-esp32.git",
         "path": "xiaozhi-esp32",
         "branch": "v2.5.2",
-        "patch": ["patches/xiaozhi-esp32.patch", "patches/local-wake.patch", "patches/head-interrupt.patch", "patches/head-tap-listening.patch", "patches/wake-transcription.patch", "patches/wake-activation.patch"]
+        "patch": ["patches/xiaozhi-esp32.patch", "patches/local-wake.patch", "patches/head-interrupt.patch", "patches/head-tap-listening.patch", "patches/wake-transcription.patch", "patches/wake-activation.patch", "patches/streaming-speech.patch"]
     },
     {
         "url": "https://github.com/bblanchon/ArduinoJson.git",

@@ -98,6 +98,7 @@ OpenaiConfig_t get_config()
     cfg.sttModel     = settings.GetString("stt_model", OPENAI_STT_MODEL_DEFAULT);
     cfg.ttsModel     = settings.GetString("tts_model", OPENAI_TTS_MODEL_DEFAULT);
     cfg.ttsVoice     = settings.GetString("tts_voice", OPENAI_TTS_VOICE_DEFAULT);
+    cfg.ttsBaseUrl   = settings.GetString("tts_base_url", "");
     cfg.wakeWord     = settings.GetString("wake_word", "StackChan");
 
     if (cfg.apiKey.empty() && std::string_view(OPENAI_API_KEY_DEFAULT).size() > 0) {
@@ -142,6 +143,7 @@ OpenaiConfig_t get_stored_config()
     cfg.sttModel     = settings.GetString("stt_model", "");
     cfg.ttsModel     = settings.GetString("tts_model", "");
     cfg.ttsVoice     = settings.GetString("tts_voice", "");
+    cfg.ttsBaseUrl   = settings.GetString("tts_base_url", "");
     cfg.wakeWord     = settings.GetString("wake_word", "");
     return cfg;
 }
@@ -170,6 +172,9 @@ static bool restore_missing_config(const OpenaiConfig_t& backup)
     restore_once("stt_model", stored.sttModel, backup.sttModel);
     restore_once("tts_model", stored.ttsModel, backup.ttsModel);
     restore_once("tts_voice", stored.ttsVoice, backup.ttsVoice);
+    if (tls_endpoint::valid_base_url(backup.ttsBaseUrl)) {
+        restore_once("tts_base_url", stored.ttsBaseUrl, backup.ttsBaseUrl);
+    }
     if (stored.wakeWord.empty() && !backup.wakeWord.empty()) {
         settings.SetString("wake_word", backup.wakeWord);
         Settings sc_settings("stackchan", true);
@@ -272,6 +277,7 @@ void set_config(const OpenaiConfig_t& config)
     if (!config.ttsVoice.empty()) {
         settings.SetString("tts_voice", config.ttsVoice);
     }
+    settings.SetString("tts_base_url", trim_trailing_slash(config.ttsBaseUrl));
     std::string clean_wake = trim_whitespace(config.wakeWord);
     if (!clean_wake.empty()) {
         settings.SetString("wake_word", clean_wake);
@@ -521,6 +527,7 @@ static esp_err_t handle_get_config(httpd_req_t* req)
     cJSON_AddStringToObject(root, "sttModel", cfg.sttModel.c_str());
     cJSON_AddStringToObject(root, "ttsModel", cfg.ttsModel.c_str());
     cJSON_AddStringToObject(root, "ttsVoice", cfg.ttsVoice.c_str());
+    cJSON_AddStringToObject(root, "ttsBaseUrl", cfg.ttsBaseUrl.c_str());
 
     char* json_str = cJSON_PrintUnformatted(root);
     httpd_resp_set_type(req, "application/json");
@@ -532,6 +539,13 @@ static esp_err_t handle_get_config(httpd_req_t* req)
 
 static esp_err_t handle_post_config(httpd_req_t* req, cJSON* root)
 {
+    auto* speech_url = cJSON_GetObjectItem(root, "ttsBaseUrl");
+    if (speech_url && (!cJSON_IsString(speech_url) ||
+        (speech_url->valuestring[0] && !tls_endpoint::valid_base_url(speech_url->valuestring)))) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, R"({"ok":false,"message":"Enter an HTTPS speech base URL or leave it blank."})");
+    }
     if (auto* url = cJSON_GetObjectItem(root, "baseUrl");
         url && (!cJSON_IsString(url) || !tls_endpoint::valid_base_url(url->valuestring))) {
         httpd_resp_set_status(req, "400 Bad Request");
@@ -569,6 +583,7 @@ static esp_err_t handle_post_config(httpd_req_t* req, cJSON* root)
     if (auto* item = cJSON_GetObjectItem(root, "ttsModel"); cJSON_IsString(item) && item->valuestring[0] != '\0') {
         cfg.ttsModel = item->valuestring;
     }
+    if (speech_url) cfg.ttsBaseUrl = speech_url->valuestring;
     if (auto* item = cJSON_GetObjectItem(root, "ttsVoice"); cJSON_IsString(item) && item->valuestring[0] != '\0') {
         cfg.ttsVoice = item->valuestring;
     }

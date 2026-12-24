@@ -17,6 +17,7 @@ struct OpenaiConfig_t {
     std::string ttsVoice;
     std::string legacySystemPrompt;  // Import only, from older SD backups.
     std::string wakeWord;
+    std::string ttsBaseUrl;  // Optional speech-only provider, never receives the chat credential.
 };
 
 namespace hal_openai {

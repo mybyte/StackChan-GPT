@@ -21,6 +21,8 @@
 #include <string>
 #include <vector>
 
+struct OpenaiConfig_t;
+
 class OpenaiProtocol : public Protocol {
 public:
     OpenaiProtocol();
@@ -128,9 +130,9 @@ private:
 
     bool TranscribeWav(const std::vector<int16_t>& pcm, std::string& out_text, std::string& out_error,
                        const WakeCandidate* wake_candidate = nullptr);
-    bool RunChatCompletionWithTools(const std::string& user_text, std::string& out_reply, std::string& out_emotion,
-                                    std::string& out_error);
-    bool StreamTtsAudio(const std::string& text, std::string& out_error);
+    bool RunChatCompletionWithTools(const OpenaiConfig_t& cfg, const std::string& user_text,
+                                    std::string& out_reply, std::string& out_emotion, std::string& out_error);
+    bool StreamTtsAudio(const OpenaiConfig_t& cfg, const std::string& text, std::string& out_error);
     std::string ExplainCameraPhotoWithOpenai(const std::string& question);
     std::string SearchWebWithOpenai(const std::string& arguments);
 };
