@@ -208,10 +208,14 @@ void Hal::xiaozhi_mcp_init()
         });
 
     mclog::tagInfo(_tag, "add robot.set_emotion tool");
+    std::string description = "Set StackChan's on-screen expression. Available expressions with an SD avatar "
+                              "(the built-in face uses the closest pose): ";
+    for (const auto& expression : avatar::expressions) {
+        if (expression.name != "neutral") description += ", ";
+        description += expression.name;
+    }
     mcp_server.AddTool(
-        "self.robot.set_emotion",
-        "Set StackChan's facial expression on the screen. "
-        "Supported emotions: 'neutral', 'happy', 'laughing', 'angry', 'sad', 'crying', 'sleepy', 'doubtful'.",
+        "self.robot.set_emotion", description,
         PropertyList({Property("emotion", kPropertyTypeString, std::string("happy"))}),
         [this](const PropertyList& properties) -> ReturnValue {
             std::string emotion = properties["emotion"].value<std::string>();
@@ -220,20 +224,8 @@ void Hal::xiaozhi_mcp_init()
             LvglLockGuard lock;
             auto& sc = GetStackChan();
             if (sc.hasAvatar()) {
-                auto& av = sc.avatar();
-                if (emotion == "happy" || emotion == "laughing") {
-                    av.setEmotion(avatar::Emotion::Happy);
-                } else if (emotion == "angry") {
-                    av.setEmotion(avatar::Emotion::Angry);
-                } else if (emotion == "sad" || emotion == "crying") {
-                    av.setEmotion(avatar::Emotion::Sad);
-                } else if (emotion == "sleepy") {
-                    av.setEmotion(avatar::Emotion::Sleepy);
-                } else if (emotion == "doubtful") {
-                    av.setEmotion(avatar::Emotion::Doubt);
-                } else {
-                    av.setEmotion(avatar::Emotion::Neutral);
-                }
+                const auto clip = avatar::findEmotion(emotion);
+                sc.avatar().setEmotion(clip == avatar::Emotion::Count ? avatar::Emotion::Neutral : clip);
             }
             return true;
         });

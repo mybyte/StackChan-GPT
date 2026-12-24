@@ -18,6 +18,11 @@ class Avatar {
 public:
     virtual ~Avatar() = default;
 
+    virtual bool usesClips() const
+    {
+        return false;
+    }
+
     /**
      * @brief Update avatar, trigger all elements, decorators and modifiers to update
      *
@@ -61,6 +66,12 @@ public:
     Emotion getEmotion() const
     {
         return _emotion;
+    }
+
+    // A neutral expression can still be listening or speaking.
+    void setActivity(Emotion activity)
+    {
+        _activity = activity;
     }
 
     Feature& leftEye()
@@ -130,6 +141,7 @@ protected:
     Avatar() = default;
 
     Emotion _emotion = Emotion::Neutral;
+    Emotion _activity = Emotion::Neutral;
     KeyElements_t _key_elements;
     ObjectPool<Decorator> _decorator_pool;
 

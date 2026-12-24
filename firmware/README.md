@@ -9,6 +9,7 @@ Modified M5Stack **StackChan** firmware (`ESP32-S3` / `M5Stack CoreS3`) that rep
 1. **`Agent.ai` Launcher App**:
    - The main launcher app and settings menu are updated to **`Agent.ai`**.
    - Opening **`Agent.ai`** launches the OpenAI voice assistant directly on the device (`OpenaiProtocol`).
+   - Build and switch [custom microSD avatars](avatars/README.md) using your own PNG artwork and animation.
    - **No Xiaozhi activation or update checks**. The source build skips the startup check, omits the update button and ignores old OTA server addresses stored in NVS. Use [Build & Flash Instructions](#build--flash-instructions) to update the firmware. Local boot validation and rollback remain enabled.
 2. **Full OpenAI Voice & Response Pipeline**:
    - **Wake word and head tap**. Say the active wake phrase or tap StackChan's face from standby, then wait for the chime. Wake detection runs locally and confirms candidates through the configured transcription endpoint. Tap while listening or thinking to return to standby. Tap during a spoken reply to interrupt it and start listening again.
