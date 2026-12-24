@@ -68,6 +68,38 @@ class AvatarPackerTest(unittest.TestCase):
             self.assertEqual(clips["happy"][0], 80)
             self.assertEqual([f.getpixel((0, 0)) for f in clips["happy"][1]], [(0, 0, 0), (255, 255, 255)])
 
+    def test_partial_frame_folders(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in ("neutral", "speaking"):
+                (root / name).mkdir()
+            Image.new("RGB", (320, 240), "white").save(root / "neutral" / "01.png")
+            Image.new("RGB", (320, 240), "green").save(root / "neutral" / "02.png")
+            Image.new("RGB", (320, 240), "red").save(root / "speaking" / "01.png")
+            (root / "timing.json").write_text('{"neutral": 240, "speaking": 90}', encoding="utf-8")
+
+            clips = load_clips(root)
+            self.assertEqual(len(clips["neutral"][1]), 2)
+            self.assertEqual(clips["speaking"][1][0].getpixel((0, 0)), (255, 0, 0))
+            self.assertEqual(clips["happy"], (240, clips["neutral"][1][:1]))
+            data = pack(clips)
+            for name, count, ms in [("neutral", 2, 240), ("happy", 1, 240), ("speaking", 1, 90)]:
+                self.assertEqual(struct.unpack_from("<HH", data, 8 + CLIPS.index(name) * 4), (count, ms))
+
+    def test_required_and_empty_frame_folders(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with self.assertRaisesRegex(ValueError, "neutral requires 1-64 PNG files"):
+                load_clips(root)
+            (root / "neutral").mkdir()
+            Image.new("RGB", (320, 240), "white").save(root / "neutral" / "01.png")
+            (root / "timing.json").write_text('{"speaking": 90}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "speaking has a duration.*but no frame directory"):
+                load_clips(root)
+            (root / "speaking").mkdir()
+            with self.assertRaisesRegex(ValueError, "speaking requires 1-64 PNG files"):
+                load_clips(root)
+
     def test_reject_invalid_clips(self):
         frame = self.clips["happy"][1][0]
         for ms, frames in [(49, [frame]), (3001, [frame]), (130.0, [frame]), (125, []),

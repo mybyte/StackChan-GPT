@@ -3,7 +3,8 @@
 """Pack 320x240 PNG sequences for StackChan. Requires Pillow 9.1 or later.
 
 Each named clip is a subdirectory containing alphabetically ordered frames.
-An optional timing.json in the source directory sets milliseconds per frame,
+Only neutral is required. Missing clips use the first neutral frame.
+An optional timing.json sets milliseconds per frame for supplied clips,
 e.g. {"neutral": 250, "speaking": 100}. The default is 125 ms.
 """
 import argparse
@@ -87,10 +88,14 @@ def load_clips(source):
         raise ValueError("timing.json must map known clip names to frame durations in ms")
     clips = {}
     for name in CLIPS:
-        paths = sorted((p for p in (source / name).glob("*.png") if ".env" not in p.name.lower()),
-                       key=lambda p: p.name)
+        directory = source / name
+        if name != "neutral" and not directory.exists():
+            if name in timing:
+                raise ValueError(f"{name} has a duration in timing.json but no frame directory")
+            continue
+        paths = sorted((p for p in directory.glob("*.png") if ".env" not in p.name.lower()), key=lambda p: p.name)
         if not 1 <= len(paths) <= 64:
-            raise ValueError(f"{source / name} requires 1-64 PNG files")
+            raise ValueError(f"{directory} requires 1-64 PNG files")
         frames = []
         for path in paths:
             with Image.open(path, formats=["PNG"]) as image:
@@ -102,12 +107,17 @@ def load_clips(source):
                 frame.paste(rgba, mask=rgba.getchannel("A"))
                 frames.append(frame)
         clips[name] = (timing.get(name, 125), frames)
+    neutral_ms, neutral_frames = clips["neutral"]
+    fallback = (neutral_ms, neutral_frames[:1])
+    for name in CLIPS:
+        clips.setdefault(name, fallback)
     return clips
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("source", type=Path, help=f"directory containing {', '.join(CLIPS)}")
+    parser.add_argument("source", type=Path,
+                        help=f"directory containing neutral and any optional clips: {', '.join(CLIPS[1:])}")
     parser.add_argument("output", type=Path, help="output .sca file")
     args = parser.parse_args()
     try:
