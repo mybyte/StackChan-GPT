@@ -22,6 +22,12 @@ public:
     ReadResult receive(void* source, Reader read);
     const uint8_t* image() const { return ready_ ? reinterpret_cast<const uint8_t*>(&model_) : nullptr; }
     const char* phrase() const { return model_.phrase; }
+    bool speech_active() const { return level_.active(); }
+    bool tunable() const { return ready_ && cnn_; }
+    uint32_t fingerprint() const { return model_.checksum; }
+    void tune(int gate_db, int sensitivity);
+    wake_activation::Levels levels() const { return level_.levels(); }
+    wake_activation::ScorePair scores() const { return scores_; }
     void reset();
     bool feed(const int16_t* pcm, size_t count);
 
@@ -61,10 +67,15 @@ private:
     } layers_[kLayers];
     int samples_ = 0, next_ = 0, warmup_ = 0;
     TrebleNoiseFilter noise_;
+    SpeechLevel level_;
     bool previous_hit_ = false, ready_ = false, cnn_ = false;
+    int gate_db_ = 0, sensitivity_ = 50;
+    bool previous_score_valid_ = false;
+    float previous_score_ = 0, previous_cutoff_ = 0;
+    wake_activation::ScorePair scores_;
 
     bool initialize();
-    void spectrum(float* bands);
+    bool spectrum(float* bands);
     bool rbf_step(float& score);
     bool cnn_step(float& score);
 };
@@ -77,6 +88,6 @@ std::string status();
 bool supported();
 bool active();
 void reset();
-bool feed(const int16_t* pcm, size_t count, std::string& phrase);
+bool feed(const int16_t* pcm, size_t count, std::string& phrase, wake_activation::LocalSettings tuning);
 
 }  // namespace local_wake

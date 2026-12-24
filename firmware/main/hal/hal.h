@@ -187,6 +187,8 @@ public:
     /* ----------------------------------- RGB ---------------------------------- */
     void setRgbColor(uint8_t index, uint8_t r, uint8_t g, uint8_t b);
     void showRgbColor(uint8_t r, uint8_t g, uint8_t b);
+    // A temporary solid color over both strips. Zero restores the underlying animation.
+    void setRgbOverlay(uint8_t r, uint8_t g, uint8_t b);
     void refreshRgb();
 
     /* ---------------------------------- Power --------------------------------- */

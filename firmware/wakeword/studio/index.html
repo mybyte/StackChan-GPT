@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wake Studio</title>
+  <link rel="stylesheet" href="/studio.css">
+  <script defer src="/studio.js"></script>
+</head>
+<body>
+  <aside>
+    <header><span class="logo" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>Wake Studio</header>
+    <div class="sidebar-title">Wake phrases</div>
+    <nav id="projects" aria-label="Wake phrases"></nav>
+    <button id="new" class="secondary"><span aria-hidden="true">＋</span> New phrase</button>
+    <footer>Samples saved on this computer</footer>
+  </aside>
+  <main>
+    <div id="welcome" hidden>
+      <h1>Choose a wake phrase</h1>
+      <p>Start a collection of voice samples for your StackChan.</p>
+      <button id="create-first" class="primary">Create phrase</button>
+    </div>
+    <div id="workspace" hidden>
+      <div class="heading">
+        <h1 id="phrase"></h1>
+        <div class="actions">
+          <a id="download" hidden download="wake.bin">Download last model</a>
+          <button id="train" class="primary">Train model <span aria-hidden="true">↗</span></button>
+        </div>
+      </div>
+      <div id="job" role="status" hidden></div>
+      <div class="categories" aria-label="Sample type">
+        <button data-kind="positive" aria-pressed="true">Wake phrase <span id="positive">0</span></button>
+        <button data-kind="negative" aria-pressed="false">Other sounds <span id="negative">0</span></button>
+      </div>
+      <section id="recorder" aria-label="Record samples">
+        <div class="inputs">
+          <div class="mic">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2m-7 9v3"/></svg>
+            <select id="device" aria-label="Recording device"><option value="">Default microphone</option></select>
+          </div>
+          <button id="enable">Choose microphone</button>
+          <label><input id="repeat" type="checkbox"> Repeat takes</label>
+        </div>
+        <div id="display">
+          <canvas id="wave" aria-hidden="true"></canvas>
+          <div class="scale" aria-hidden="true"><span>0.0</span><span>0.6</span><span>1.2</span><span>1.8</span><span>2.4 s</span></div>
+        </div>
+        <div class="controls">
+          <button id="record"><span class="dot"></span><span id="record-label">Record take</span></button>
+          <div id="cue" role="status"></div>
+        </div>
+      </section>
+      <div id="samples">
+        <div class="sample-heading">
+          <h2>Samples</h2>
+          <button id="import" class="secondary">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5"/></svg>
+            Import clips
+          </button>
+          <input type="file" id="files" accept="audio/*,.wav,.mp3,.ogg,.flac,.m4a,.webm" multiple hidden>
+        </div>
+        <div id="notice" role="status" hidden></div>
+        <div id="empty">
+          <strong>Drop audio files here</strong>
+          <p>One example per file, up to 30 seconds. WAV, MP3 and other formats your browser supports.</p>
+        </div>
+        <div id="list"></div>
+        <button id="more" class="secondary" hidden>Show more</button>
+      </div>
+    </div>
+    <p id="error" role="alert" hidden></p>
+  </main>
+  <dialog id="new-phrase" aria-labelledby="create-title">
+    <form id="phrase-form">
+      <h2 id="create-title">New wake phrase</h2>
+      <label>What should wake your StackChan?
+        <input id="name" type="text" placeholder="Hey Nova" maxlength="63" autocomplete="off" required autofocus>
+      </label>
+      <p>Choose a phrase you can say in 0.3 to 1.4 seconds.</p>
+      <p id="name-error" role="alert" hidden></p>
+      <div class="actions">
+        <button class="secondary" type="button" data-close>Cancel</button>
+        <button class="primary" type="submit">Create phrase</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="training" aria-labelledby="training-title">
+    <form id="training-form">
+      <h2 id="training-title">Train a wake model</h2>
+      <p id="blend"></p>
+      <label>Language for similar-sounding examples
+        <select id="language"><option value="de">German</option><option value="en">English</option></select>
+      </label>
+      <label class="confirmation">
+        <input id="transcription-check" type="checkbox" checked aria-describedby="validation-rule">
+        My StackChan confirms wakes by transcription
+      </label>
+      <p id="validation-rule"></p>
+      <p>Generating a new voice dataset requires an NVIDIA GPU and uv. First setup downloads several GB. Training runs locally.</p>
+      <div class="actions">
+        <button class="secondary" type="button" data-close>Cancel</button>
+        <button class="primary" type="submit">Start training</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

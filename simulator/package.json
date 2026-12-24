@@ -1,0 +1,30 @@
+{
+  "name": "stackchan-simulator",
+  "productName": "StackChan Simulator",
+  "version": "0.2.1",
+  "description": "Desktop simulator for StackChan-GPT firmware",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "main": "main.cjs",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "setup": "node scripts/assets.cjs && node scripts/prepare.cjs",
+    "start": "npm run setup && electron .",
+    "package": "npm run setup && node scripts/package.cjs",
+    "test": "node --test test/*.test.js",
+    "smoke": "npm run setup && electron . --smoke-test"
+  },
+  "devDependencies": {
+    "@electron/packager": "20.3.1",
+    "@fontsource-variable/inter": "5.3.2",
+    "@fontsource-variable/jetbrains-mono": "5.3.1",
+    "@resvg/resvg-js": "2.6.2",
+    "electron": "45.8.2",
+    "lucide-static": "1.96.0",
+    "tar": "8.1.12",
+    "three": "0.188.0"
+  }
+}

@@ -1,16 +1,24 @@
 /* SPDX-License-Identifier: MIT */
 #include "admin_server.h"
+#include "wake_activation.h"
 #include "admin_identity_store.h"
 #include "admin_pages.h"
 #include "hal_openai.h"
 #include "hal_sd_backup.h"
 #include "local_wake.h"
 
+#include <esp_app_desc.h>
+#include "app_build_identity.h"
+#include <esp_image_format.h>
 #include <esp_https_server.h>
 #include <esp_log.h>
+#include <esp_ota_ops.h>
 #include <esp_partition.h>
 #include <esp_random.h>
+#include <esp_system.h>
 #include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <lwip/sockets.h>
 #include <mbedtls/platform_util.h>
 #include <nvs.h>
@@ -30,6 +38,7 @@ namespace hal_openai {
 namespace {
 
 constexpr char kCookie[] = "__Host-stackchan";
+constexpr char kFirmwarePath[] = "/api/firmware";
 constexpr char kNvs[] = "web_admin";
 constexpr char kIdentityKey[] = "identity_v1";
 // Serializes server startup and SD restore so neither can replace the other's identity.
@@ -112,6 +121,137 @@ esp_err_t reply(httpd_req_t* req, const char* status, const char* body)
 esp_err_t unavailable(httpd_req_t* req)
 {
     return reply(req, "503 Service Unavailable", R"({"ok":false,"message":"Admin storage or security service unavailable."})");
+}
+
+const esp_partition_t* firmware_slot()
+{
+    const auto* running = esp_ota_get_running_partition();
+    const auto* next = esp_ota_get_next_update_partition(running);
+    if (!next || next == running ||
+        !esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, nullptr)) {
+        return nullptr;
+    }
+    return next;
+}
+
+esp_err_t firmware_info(httpd_req_t* req)
+{
+    const auto* slot = firmware_slot();
+    const auto* running = esp_ota_get_running_partition();
+    esp_ota_img_states_t state;
+    const bool confirmed = running && esp_ota_get_state_partition(running, &state) == ESP_OK &&
+                           state == ESP_OTA_IMG_VALID;
+    const auto identity = app_build_identity();
+    char body[256];
+    std::snprintf(body, sizeof(body),
+                  R"({"version":"%s","maxBytes":%zu,"appElfSha256":"%s","confirmed":%s})",
+                  FIRMWARE_VERSION, slot ? static_cast<size_t>(slot->size) : 0, identity.data(),
+                  confirmed ? "true" : "false");
+    return reply(req, "200 OK", body);
+}
+
+esp_err_t reject_firmware_upload(httpd_req_t* req, const char* status, const char* body)
+{
+    // Close the socket so the server doesn't drain the rest of a rejected upload.
+    httpd_resp_set_hdr(req, "Connection", "close");
+    reply(req, status, body);
+    return ESP_FAIL;
+}
+
+esp_err_t upload_firmware(httpd_req_t* req)
+{
+    constexpr size_t desc_offset = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t);
+    constexpr size_t header_size = desc_offset + sizeof(esp_app_desc_t);
+    const auto* slot = firmware_slot();
+    if (!slot) {
+        return reject_firmware_upload(req, "409 Conflict",
+            R"({"ok":false,"message":"No inactive OTA application slot is available."})");
+    }
+    if (req->content_len > slot->size) {
+        return reject_firmware_upload(req, "413 Payload Too Large",
+            R"({"ok":false,"message":"The image is too large for the OTA slot. Choose the app-only stack-chan.bin."})");
+    }
+    if (req->content_len < header_size) {
+        return reject_firmware_upload(req, "400 Bad Request",
+            R"({"ok":false,"message":"The application image is missing or incomplete."})");
+    }
+
+    char buffer[2048];
+    const auto deadline = seconds() + 120;
+    auto read = [&](size_t count) {
+        size_t used = 0;
+        while (used < count) {
+            if (seconds() >= deadline) return false;
+            const int received = httpd_req_recv(req, buffer + used, count - used);
+            if (received <= 0) return false;
+            used += static_cast<size_t>(received);
+        }
+        return true;
+    };
+    auto interrupted = [&]() {
+        return reject_firmware_upload(req, "408 Request Timeout",
+            R"({"ok":false,"message":"Firmware upload interrupted. Please try again."})");
+    };
+    if (!read(header_size)) return interrupted();
+
+    esp_image_header_t image{};
+    esp_app_desc_t app{};
+    std::memcpy(&image, buffer, sizeof(image));
+    std::memcpy(&app, buffer + desc_offset, sizeof(app));
+    if (image.magic != ESP_IMAGE_HEADER_MAGIC || image.chip_id != ESP_CHIP_ID_ESP32S3 ||
+        app.magic_word != ESP_APP_DESC_MAGIC_WORD ||
+        std::strncmp(app.project_name, esp_app_get_description()->project_name, sizeof(app.project_name)) != 0) {
+        return reject_firmware_upload(req, "400 Bad Request",
+            R"({"ok":false,"message":"Choose the app-only stack-chan.bin built for this StackChan."})");
+    }
+
+    auto flash_error = [&](esp_err_t error) {
+        ESP_LOGE("Admin", "Firmware update failed: %s", esp_err_to_name(error));
+        return reject_firmware_upload(req, "500 Internal Server Error",
+            R"({"ok":false,"message":"Could not install the firmware. Please try again."})");
+    };
+    esp_ota_handle_t ota;
+    esp_err_t result = esp_ota_begin(slot, OTA_WITH_SEQUENTIAL_WRITES, &ota);
+    if (result == ESP_ERR_OTA_ROLLBACK_INVALID_STATE) {
+        return reject_firmware_upload(req, "409 Conflict",
+            R"({"ok":false,"message":"StackChan is still confirming its current firmware. Wait for startup to finish and retry."})");
+    }
+    if (result != ESP_OK) return flash_error(result);
+
+    size_t count = header_size;
+    size_t remaining = req->content_len;
+    for (;;) {
+        result = esp_ota_write(ota, buffer, count);
+        if (result != ESP_OK) {
+            esp_ota_abort(ota);
+            return flash_error(result);
+        }
+        remaining -= count;
+        if (remaining == 0) break;
+        count = std::min(remaining, sizeof(buffer));
+        if (!read(count)) {
+            esp_ota_abort(ota);
+            return interrupted();
+        }
+    }
+
+    result = esp_ota_end(ota);
+    if (result != ESP_OK && result != ESP_ERR_OTA_VALIDATE_FAILED) return flash_error(result);
+
+    // Bound the image to the upload so old bytes beyond its end can't complete a truncated image.
+    const esp_partition_pos_t uploaded{slot->address, static_cast<uint32_t>(req->content_len)};
+    esp_image_metadata_t metadata{};
+    if (result != ESP_OK || esp_image_get_metadata(&uploaded, &metadata) != ESP_OK) {
+        return reject_firmware_upload(req, "400 Bad Request",
+            R"({"ok":false,"message":"Firmware validation failed. Build a fresh app-only stack-chan.bin and try again."})");
+    }
+    result = esp_ota_set_boot_partition(slot);
+    if (result != ESP_OK) return flash_error(result);
+
+    reply(req, "200 OK", R"({"ok":true,"message":"Firmware verified. StackChan is restarting."})");
+    // Let the HTTPS response reach the browser before restarting.
+    vTaskDelay(pdMS_TO_TICKS(700));
+    esp_restart();
 }
 
 esp_err_t upload_wake_word(httpd_req_t* req)
@@ -313,6 +453,7 @@ esp_err_t dispatch(httpd_req_t* req)
     const std::string_view uri(req->uri);
     const auto path = uri.substr(0, uri.find('?'));
     const bool post = req->method == HTTP_POST;
+    const bool firmware_upload = post && path == kFirmwarePath;
     char cookie[65]{};
     size_t size = sizeof(cookie);
     const bool signed_in = configured && httpd_req_get_cookie_val(req, kCookie, cookie, &size) == ESP_OK &&
@@ -322,9 +463,13 @@ esp_err_t dispatch(httpd_req_t* req)
         return httpd_resp_sendstr(req, configured ? kLoginHtml.data() : kSetupHtml.data());
     }
     if (!signed_in && !(post && (path == "/api/login" || path == "/api/setup"))) {
+        if (firmware_upload) {
+            return reject_firmware_upload(req, "401 Unauthorized", R"({"ok":false,"message":"Sign in to continue."})");
+        }
         return reply(req, "401 Unauthorized", R"({"ok":false,"message":"Sign in to continue."})");
     }
     if (req->method == HTTP_GET && path == "/api/nvs") return storage_usage(req);
+    if (req->method == HTTP_GET && path == kFirmwarePath) return firmware_info(req);
     Payload payload;
     if (post) {
         // Require a non-simple request. No CORS preflight is granted to other origins.
@@ -332,7 +477,17 @@ esp_err_t dispatch(httpd_req_t* req)
         if (httpd_req_get_hdr_value_str(req, "X-StackChan", marker, sizeof(marker)) != ESP_OK ||
             strcmp(marker, "1") != 0 ||
             httpd_req_get_hdr_value_str(req, "Content-Type", type, sizeof(type)) != ESP_OK) {
+            if (firmware_upload) {
+                return reject_firmware_upload(req, "403 Forbidden", R"({"ok":false,"message":"Expected a same-origin request."})");
+            }
             return reply(req, "403 Forbidden", R"({"ok":false,"message":"Expected a same-origin request."})");
+        }
+        if (firmware_upload) {
+            if (strcasecmp(type, "application/octet-stream") != 0) {
+                return reject_firmware_upload(req, "415 Unsupported Media Type",
+                    R"({"ok":false,"message":"Send the firmware binary as application/octet-stream."})");
+            }
+            return upload_firmware(req);
         }
         if (path == "/api/wake-word") {
             if (strcasecmp(type, "application/octet-stream") != 0) {
@@ -362,6 +517,7 @@ esp_err_t dispatch(httpd_req_t* req)
             return authenticate(req, path, payload.json);
         }
         if (path == "/api/logout") {
+            wake_activation::end_session();
             session.clear();
             httpd_resp_set_hdr(req, "Set-Cookie", "__Host-stackchan=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0");
             return reply(req, "200 OK", R"({"ok":true})");

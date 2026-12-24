@@ -5,6 +5,7 @@
  */
 #include "stackchan_display.h"
 #include <hal/hal_openai.h>
+#include <hal/wake_leds.h>
 #include <esp_log.h>
 #include <esp_err.h>
 #include <esp_lvgl_port.h>
@@ -607,6 +608,8 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
             idle_expression_modifier_id_ = -1;
         }
 
+        // A tap can cancel a wake check while its HTTP call is still blocked.
+        wake_leds::clear();
         _is_xiaozhi_idle = false;
     }
 }

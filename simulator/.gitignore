@@ -1,0 +1,8 @@
+/node_modules/
+/emu/vendor/
+/assets/
+/dist/
+/test-output/
+/work/
+/NVIDIA Corporation/
+*.log

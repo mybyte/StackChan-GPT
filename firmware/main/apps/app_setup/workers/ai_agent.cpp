@@ -7,6 +7,7 @@
 #include <mooncake_log.h>
 #include <hal/hal.h>
 #include <hal/hal_openai.h>
+#include <hal/wake_activation.h>
 #include <apps/common/loading_page/loading_page.h>
 #include <array>
 #include <vector>
@@ -24,6 +25,62 @@ static const std::array<const char*, 8> _openai_models = {
     {"gpt-live", "gpt-5.4-nano", "gpt-5.5", "gpt-5.6-terra", "gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1"}};
 
 }  // namespace
+
+ActivationSetupWorker::ActivationSetupWorker()
+{
+    const auto settings = wake_activation::settings();
+    panel_ = std::make_unique<Container>(lv_screen_active());
+    panel_->setSize(320, 240);
+    panel_->align(LV_ALIGN_CENTER, 0, 0);
+    panel_->setBgColor(lv_color_hex(0xEDF4FF));
+    panel_->removeFlag(LV_OBJ_FLAG_SCROLLABLE);
+
+    auto label = [this](const std::string& text, int y) {
+        auto result = std::make_unique<Label>(*panel_);
+        result->setText(text);
+        result->setTextFont(&lv_font_montserrat_16);
+        result->setTextColor(lv_color_hex(0x26206A));
+        result->align(LV_ALIGN_TOP_MID, 0, y);
+        return result;
+    };
+    auto slider = [this](int min, int max, int value, int y) {
+        auto result = std::make_unique<Slider>(*panel_);
+        result->setRange(min, max);
+        result->setValue(value);
+        result->setSize(245, 16);
+        result->align(LV_ALIGN_TOP_MID, 0, y);
+        return result;
+    };
+    save_ = std::make_unique<Button>(*panel_);
+    apply_button_common_style(*save_);
+    save_->align(LV_ALIGN_TOP_MID, 0, 145);
+    save_->setSize(210, 45);
+    if (!settings.tunable) {
+        gate_label_ = label("Local tuning unavailable", 40);
+        save_->label().setText("Back");
+        save_->onClick().connect([this]() { _is_done = true; });
+        return;
+    }
+
+    gate_label_ = label(fmt::format("Noise gate {} dB", settings.saved.gate_db), 12);
+    sensitivity_label_ = label(fmt::format("Wake sensitivity {}", settings.saved.sensitivity), 76);
+    gate_ = slider(wake_activation::kMinGateDb, wake_activation::kMaxGateDb, settings.saved.gate_db, 42);
+    sensitivity_ = slider(0, 100, settings.saved.sensitivity, 106);
+    gate_->onValueChanged().connect([this](int32_t value) {
+        gate_label_->setText(fmt::format("Noise gate {} dB", value));
+    });
+    sensitivity_->onValueChanged().connect([this](int32_t value) {
+        sensitivity_label_->setText(fmt::format("Wake sensitivity {}", value));
+    });
+    save_->label().setText("Save tuning");
+    save_->onClick().connect([this, revision = settings.revision]() {
+        if (wake_activation::save_room_controls(revision, gate_->getValue(), sensitivity_->getValue())) {
+            _is_done = true;
+        } else {
+            save_->label().setText("Save failed · reopen");
+        }
+    });
+}
 
 OpenaiSetupWorker::OpenaiSetupWorker()
 {

@@ -37,6 +37,17 @@ protected:
     bool _is_done = false;
 };
 
+class ActivationSetupWorker : public WorkerBase {
+public:
+    ActivationSetupWorker();
+
+private:
+    std::unique_ptr<uitk::lvgl_cpp::Container> panel_;
+    std::unique_ptr<uitk::lvgl_cpp::Label> gate_label_, sensitivity_label_;
+    std::unique_ptr<uitk::lvgl_cpp::Slider> gate_, sensitivity_;
+    std::unique_ptr<uitk::lvgl_cpp::Button> save_;
+};
+
 class NetworkTestWorker : public WorkerBase {
 public:
     NetworkTestWorker();

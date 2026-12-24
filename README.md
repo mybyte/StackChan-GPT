@@ -4,6 +4,10 @@
 
 This repository contains the official [m5stack/StackChan](https://github.com/m5stack/StackChan) firmware modified to use the **OpenAI API** directly when the **`GPT-Live`** (`Agent.ai`) app is selected on the device, without signing into or activating against the original Xiaozhi / M5Stack AI server.
 
+## Desktop simulator
+
+Run the [StackChan Simulator](simulator/README.md) on Windows, Linux or macOS with Node.js 22.12 or newer. In `simulator/`, run `npm ci` followed by `npm start`. It boots the bundled v1.8.11 image locally and supports a mouse-operated 3D model, audio devices and an optional webcam. The simulated board automatically uses the computer’s internet connection over virtual Wi-Fi. The network menu also offers local API and LAN access or offline mode. Use test data only. This image uses plaintext backups.
+
 ## HTTPS administration (source build)
 
 **The bundled v1.8.11 binary predates the security changes.** Build and flash the [current firmware](firmware/README.md#build--flash-instructions) to use verified HTTPS/WSS, the device-specific certificate, and password-protected administration.

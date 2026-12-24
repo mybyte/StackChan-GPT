@@ -1,0 +1,318 @@
+diff --git a/main/application.cc b/main/application.cc
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -1,6 +1,8 @@
+ #include "application.h"
+ #include <hal/hal.h>
+ #include <hal/openai_protocol.h>
++#include <hal/local_wake.h>
++#include <hal/wake_activation.h>
+ #include "assets.h"
+ #include "assets/lang_config.h"
+ #include "audio_codec.h"
+@@ -875,6 +877,29 @@
+     }
+ }
+ 
++void Application::RunWakeActivationTest(uint32_t id, wake_activation::Request request) {
++    using wake_activation::Outcome;
++    if (!wake_activation::test_pending(id)) return;
++    const auto generation = wake_state_generation_.load();
++    auto current = [this, generation, id]() {
++        return wake_activation::test_pending(id) && GetDeviceState() == kDeviceStateIdle &&
++               wake_state_generation_.load() == generation;
++    };
++    if (!protocol_ || !current() ||
++        (wake_activation::test_kind(id) == wake_activation::Test::Transcription && !audio_service_.IsAfeWakeWord())) {
++        wake_activation::update(id, Outcome::Unavailable);
++        wake_activation::finish_test(id);
++        return;
++    }
++    auto phrase = local_wake::status();
++    if (!local_wake::active()) {
++        const auto suffix = phrase.rfind(" (");
++        if (suffix != std::string::npos) phrase.resize(suffix);
++    }
++    static_cast<OpenaiProtocol*>(protocol_.get())->QueueWakeTest(id, std::move(phrase), std::move(current),
++                                                               std::move(request));
++}
++
+ void Application::HandleWakeWordDetectedEvent() {
+     const auto wake_generation = wake_event_generation_.load();
+     if (!protocol_ || wake_generation != wake_state_generation_.load()) {
+@@ -893,11 +918,14 @@
+         };
+         auto* openai = static_cast<OpenaiProtocol*>(protocol_.get());
+         if (openai->ConfirmWakeWord(wake_word, audio_service_.TakeWakeWordPcm(), is_current,
+-                                    [this, is_current, wake_word](bool confirmed) {
+-            Schedule([this, is_current, wake_word, confirmed]() {
+-                if (!protocol_ || !is_current()) return;
++                                    [this, is_current, wake_word](bool confirmed, uint32_t attempt) {
++            Schedule([this, is_current, wake_word, confirmed, attempt]() {
++                if (!protocol_ || !is_current()) {
++                    if (confirmed) wake_activation::update(attempt, wake_activation::Outcome::Cancelled);
++                    return;
++                }
+                 if (confirmed) {
+-                    HandleConfirmedWakeWord(wake_word);
++                    HandleConfirmedWakeWord(wake_word, attempt);
+                 } else {
+                     audio_service_.EnableWakeWordDetection(true);
+                 }
+@@ -911,15 +939,15 @@
+     HandleConfirmedWakeWord(wake_word);
+ }
+ 
+-void Application::HandleConfirmedWakeWord(const std::string& wake_word) {
++void Application::HandleConfirmedWakeWord(const std::string& wake_word, uint32_t attempt) {
+     auto state = GetDeviceState();
+     ESP_LOGI(TAG, "Wake word detected: %s (state: %d)", wake_word.c_str(), (int)state);
+ 
+     if (state == kDeviceStateIdle) {
+-        BeginWakeWordInvoke(wake_word);
++        BeginWakeWordInvoke(wake_word, attempt);
+     } else if (state == kDeviceStateNotifying) {
+         StopNotification();
+-        BeginWakeWordInvoke(wake_word);
++        BeginWakeWordInvoke(wake_word, attempt);
+     } else if (state == kDeviceStateSpeaking || state == kDeviceStateListening) {
+         AbortSpeaking(kAbortReasonWakeWordDetected);
+         // Clear send queue to avoid sending residues to server
+@@ -943,11 +971,12 @@
+     }
+ }
+ 
+-void Application::BeginWakeWordInvoke(const std::string& wake_word) {
++void Application::BeginWakeWordInvoke(const std::string& wake_word, uint32_t attempt) {
+     // Always pass through the connecting state, even if the audio channel is
+     // already opened. ContinueWakeWordInvoke() rejects any other state, so
+     // skipping this transition would silently drop the wake word invocation.
+     if (!SetDeviceState(kDeviceStateConnecting)) {
++        wake_activation::update(attempt, wake_activation::Outcome::Cancelled);
+         // Wake word detection was stopped by the detection itself; restore it
+         // so the device does not become unresponsive to wake words.
+         audio_service_.EnableWakeWordDetection(true);
+@@ -957,16 +986,17 @@
+     if (!protocol_->IsAudioChannelOpened()) {
+         // Schedule to let the state change be processed first (UI update),
+         // then continue with OpenAudioChannel which may block for ~1 second
+-        Schedule([this, wake_word]() { ContinueWakeWordInvoke(wake_word); });
++        Schedule([this, wake_word, attempt]() { ContinueWakeWordInvoke(wake_word, attempt); });
+         return;
+     }
+     // Channel already opened, continue directly
+-    ContinueWakeWordInvoke(wake_word);
+-}
+-
+-void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
++    ContinueWakeWordInvoke(wake_word, attempt);
++}
++
++void Application::ContinueWakeWordInvoke(const std::string& wake_word, uint32_t attempt) {
+     // Check state again in case it was changed during scheduling
+     if (GetDeviceState() != kDeviceStateConnecting) {
++        wake_activation::update(attempt, wake_activation::Outcome::Cancelled);
+         return;
+     }
+ 
+@@ -976,6 +1006,7 @@
+ 
+     if (!protocol_->IsAudioChannelOpened()) {
+         if (!protocol_->OpenAudioChannel()) {
++            wake_activation::update(attempt, wake_activation::Outcome::Unavailable);
+             // Return to idle so the device is not stuck in the connecting
+             // state (not every failure path reports a network error), and
+             // wake word detection is re-enabled by the idle state handler.
+@@ -989,6 +1020,8 @@
+     // The local wake phrase never enters the conversation audio queue.
+     play_popup_on_listening_ = true;
+     SetListeningMode(GetDefaultListeningMode());
++    wake_activation::update(attempt, GetDeviceState() == kDeviceStateListening
++                                        ? wake_activation::Outcome::Listening : wake_activation::Outcome::Cancelled);
+ }
+ 
+ void Application::HandleStateChangedEvent() {
+diff --git a/main/application.h b/main/application.h
+--- a/main/application.h
++++ b/main/application.h
+@@ -21,6 +21,8 @@
+ #include "device_state.h"
+ #include "device_state_machine.h"
+ #include "notify/notify_player.h"
++
++namespace wake_activation { struct Request; }
+ 
+ // Main event bits
+ #define MAIN_EVENT_SCHEDULE             (1 << 0)
+@@ -113,6 +115,7 @@
+ 
+     void Reboot();
+     void WakeWordInvoke(const std::string& wake_word);
++    void RunWakeActivationTest(uint32_t id, wake_activation::Request request);
+     bool UpgradeFirmware(const std::string& url, const std::string& version = "");
+     bool CanEnterSleepMode();
+     void SendMcpMessage(const std::string& payload);
+@@ -170,10 +173,10 @@
+     void HandleNetworkDisconnectedEvent();
+     void HandleActivationDoneEvent();
+     void HandleWakeWordDetectedEvent();
+-    void HandleConfirmedWakeWord(const std::string& wake_word);
++    void HandleConfirmedWakeWord(const std::string& wake_word, uint32_t attempt = 0);
+     void ContinueOpenAudioChannel(ListeningMode mode);
+-    void BeginWakeWordInvoke(const std::string& wake_word);
+-    void ContinueWakeWordInvoke(const std::string& wake_word);
++    void BeginWakeWordInvoke(const std::string& wake_word, uint32_t attempt = 0);
++    void ContinueWakeWordInvoke(const std::string& wake_word, uint32_t attempt);
+     void StartListeningAudio();
+     void ConfigureWakeWordForListening();
+     void StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles);
+diff --git a/main/audio/engines/afe_audio_engine.cc b/main/audio/engines/afe_audio_engine.cc
+--- a/main/audio/engines/afe_audio_engine.cc
++++ b/main/audio/engines/afe_audio_engine.cc
+@@ -13,14 +13,10 @@
+ 
+ #include <hal/local_wake.h>
+ #include <hal/robot_dance.h>
++#include <hal/wake_activation.h>
+ 
+ #include "audio_service.h"
+ #include "wake_words/custom_wake_word.h"
+-
+-namespace {
+-constexpr size_t kWakeClipSamples = 16000 * 2;
+-constexpr size_t kWakeTailSamples = 16000 * 320 / 1000;
+-}
+ 
+ #define TAG "AfeAudioEngine"
+ 
+@@ -96,7 +92,7 @@
+         custom_wake_word_ = std::make_unique<CustomWakeWord>();
+         custom_wake_word_->OnWakeWordDetected([this](const std::string& wake_word) {
+             last_detected_wake_word_ = wake_word;
+-            wake_word_tail_samples_ = kWakeTailSamples;
++            wake_word_tail_samples_ = wake_activation::kWakeTailSamples;
+         });
+         if (!custom_wake_word_->Initialize(codec_, models_)) {
+             ESP_LOGE(TAG, "Failed to initialize MultiNet wake-word detector");
+@@ -125,7 +121,7 @@
+         }
+     }
+ 
+-    if (HasWakeWord() && !wake_word_audio_cache_.Initialize(kWakeClipSamples)) {
++    if (HasWakeWord() && !wake_word_audio_cache_.Initialize(wake_activation::kWakeClipSamples)) {
+         ESP_LOGW(TAG, "Wake-word confirmation audio cache allocation failed");
+     }
+ 
+@@ -458,6 +454,7 @@
+     const size_t count = result->data_size / sizeof(int16_t);
+     if (wake_word_reset_pending_.exchange(false)) {
+         wake_word_audio_cache_.Clear();
++        wake_filter_.reset();
+         wake_word_tail_samples_ = 0;
+     }
+     if (robot_dance::is_active()) {
+@@ -466,6 +463,7 @@
+             robot_dance::feed_pcm(result->data, count, 16000);
+         }
+         wake_word_audio_cache_.Clear();
++        wake_filter_.reset();
+         if (wake_word_tail_samples_ != 0 && wake_detector_ == WakeDetector::kMultiNet) {
+             custom_wake_word_->Start();
+         }
+@@ -473,9 +471,42 @@
+         local_wake::reset();
+         return;
+     }
++    // A first upload can arrive while the built-in detector is running.
++    // Switch on the AFE fetch task between frames outside a clip capture.
++    if (wake_detector_ == WakeDetector::kWakeNet && !wake_word_tail_samples_ &&
++        !wake_activation::testing() && local_wake::active()) {
++        afe_iface_->disable_wakenet(afe_data_);
++        wake_detector_ = WakeDetector::kPersonal;
++    }
++
++    const auto tuning = wake_activation::local_settings();
++    const auto* wake_pcm = result->data;
++    if (wake_detector_ == WakeDetector::kPersonal) {
++        // Keep the entire rolling clip on the same filter settings.
++        if (!wake_word_tail_samples_ && !wake_test_capture_ &&
++            wake_filter_.configure(tuning.high_pass_hz, tuning.low_pass_hz)) {
++            wake_word_audio_cache_.Clear();
++            local_wake::reset();
++        }
++        if (wake_filter_.active()) {
++            wake_filtered_audio_.resize(count);
++            wake_filter_.process(result->data, wake_filtered_audio_.data(), count);
++            wake_pcm = wake_filtered_audio_.data();
++        }
++    }
++
++    const bool testing = wake_activation::capture_frame(wake_pcm, count);
++    if (testing != wake_test_capture_) {
++        wake_test_capture_ = testing;
++        wake_word_audio_cache_.Clear();
++        wake_word_tail_samples_ = 0;
++        local_wake::reset();
++        if (wake_detector_ == WakeDetector::kMultiNet && !testing) custom_wake_word_->Start();
++    }
++    if (testing) return;
+     if (wake_word_tail_samples_ != 0) {
+         const size_t tail = std::min(count, wake_word_tail_samples_);
+-        wake_word_audio_cache_.Store(result->data, tail);
++        wake_word_audio_cache_.Store(wake_pcm, tail);
+         wake_word_tail_samples_ -= tail;
+         if (wake_word_tail_samples_ == 0 && IsWakeWordDetectionEnabled()) {
+             xEventGroupClearBits(event_group_, kWakeWordEnabled);
+@@ -486,19 +517,13 @@
+         }
+         return;
+     }
+-    wake_word_audio_cache_.Store(result->data, count);
++    wake_word_audio_cache_.Store(wake_pcm, count);
+     if (wake_detector_ == WakeDetector::kMultiNet) {
+         custom_wake_word_->FeedMono(result->data, count);
+         return;
+     }
+-    // A first upload can arrive while the built-in detector is running.
+-    // Only the AFE fetch task changes the pipeline, between complete frames.
+-    if (wake_detector_ == WakeDetector::kWakeNet && local_wake::active()) {
+-        afe_iface_->disable_wakenet(afe_data_);
+-        wake_detector_ = WakeDetector::kPersonal;
+-    }
+     if (wake_detector_ == WakeDetector::kPersonal) {
+-        if (!local_wake::feed(result->data, count, last_detected_wake_word_) ||
++        if (!local_wake::feed(wake_pcm, count, last_detected_wake_word_, tuning) ||
+             !IsWakeWordDetectionEnabled()) return;
+     } else {
+         if (result->wakeup_state != WAKENET_DETECTED) return;
+@@ -509,7 +534,7 @@
+         }
+         last_detected_wake_word_ = wake_words_[model_index];
+     }
+-    wake_word_tail_samples_ = kWakeTailSamples;
++    wake_word_tail_samples_ = wake_activation::kWakeTailSamples;
+ }
+ 
+ std::vector<int16_t> AfeAudioEngine::TakeWakeWordPcm() {
+diff --git a/main/audio/engines/afe_audio_engine.h b/main/audio/engines/afe_audio_engine.h
+--- a/main/audio/engines/afe_audio_engine.h
++++ b/main/audio/engines/afe_audio_engine.h
+@@ -14,6 +14,7 @@
+ #include <freertos/FreeRTOS.h>
+ #include <freertos/event_groups.h>
+ #include <freertos/task.h>
++#include <hal/wake_filter.h>
+ 
+ #include "audio_engine.h"
+ #include "wake_words/wake_word_audio_cache.h"
+@@ -98,7 +99,10 @@
+     StaticTask_t* wake_word_encode_task_buffer_ = nullptr;
+     StackType_t* wake_word_encode_task_stack_ = nullptr;
+     WakeWordAudioCache wake_word_audio_cache_;
++    wake_activation::WakeFilter wake_filter_;
++    std::vector<int16_t> wake_filtered_audio_;
+     std::atomic<bool> wake_word_reset_pending_{false};
++    bool wake_test_capture_ = false;
+     size_t wake_word_tail_samples_ = 0;  // Owned by ProcessingTask.
+     std::deque<std::vector<uint8_t>> wake_word_opus_;
+     std::mutex wake_word_mutex_;

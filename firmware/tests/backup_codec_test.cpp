@@ -44,6 +44,7 @@ void round_trip(const Key& key)
 {
     Backup_t source, decoded;
     source.wifi = {{"Test WLAN", "first-fixture"}, {"Second WLAN", "second-fixture"}, {"Open WLAN", ""}};
+    source.activation = R"({"version":1,"credential":"wake-only-fixture","custom":true})";
     source.openai = {"api-fixture", "https://example.test/v1", "chat", "asr", "speech", "voice",
                      "Line 1\nLine 2", "hello"};
     source.identity = std::make_unique<admin::Identity>();

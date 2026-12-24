@@ -27,6 +27,9 @@ int main()
     const auto first = time_prefix(1704067200);
     const auto next = time_prefix(1704067201);
     const std::string label = "Current local date and time: ";
+    check(local_date_time(0).empty(), "an unset clock has no local time");
+    check(first == label + local_date_time(1704067200) + "\n" &&
+          next == label + local_date_time(1704067201) + "\n", "tool and prompt use the same local clock");
     check(first.rfind(label, 0) == 0 && first.size() == label.size() + 26, "timestamp length");
     const auto iso = first.substr(label.size());
     check(iso[4] == '-' && iso[7] == '-' && iso[10] == 'T' && iso[13] == ':' && iso[16] == ':' &&

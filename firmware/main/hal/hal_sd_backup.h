@@ -24,6 +24,7 @@ struct Backup_t {
     std::vector<WifiCredential_t> wifi;
     OpenaiConfig_t openai;  // Only fields that were explicitly stored; empty fields mean "unset".
     std::unique_ptr<admin::Identity> identity;
+    std::string activation;  // Versioned settings, encrypted as a single profile on the card.
 };
 
 struct LoadResult_t {

@@ -11,6 +11,7 @@
 #include "openai_web_search.h"
 #include "openai_config.h"
 #include "robot_dance.h"
+#include "wake_leds.h"
 #include "wake_phrase.h"
 #include "hal.h"
 #include "board/hal_bridge.h"
@@ -52,8 +53,7 @@ constexpr int kNoSpeechTimeoutMs     = 10000; // 10s active listening window bef
 constexpr size_t kMaxHistoryTurns  = 8;                       // 4 user + 4 assistant turns
 constexpr int kHttpTimeoutMs       = 35000;
 constexpr int kHttpReadPollMs      = 500;
-constexpr int64_t kWakeConfirmDeadlineUs = 4500000;
-constexpr int64_t kWakeRequestIntervalUs = 3000000;
+constexpr char kWakeSpeakerQuery[] = "?match_speakers=true";
 constexpr int kMaxToolRounds       = 3;
 
 constexpr int kLiveConnectTimeoutMs  = 10000;
@@ -221,6 +221,8 @@ bool build_system_prompt(const OpenaiConfig_t& cfg, bool live_voice, std::string
     std::string name   = cfg.wakeWord.empty() ? std::string("StackChan") : cfg.wakeWord;
     prompt += "\nYour device name is " + name + ". Use it as your name unless your persona specifies another.";
     prompt +=
+        " For the local date or time, use the device timestamp or call self__robot__get_local_time."
+        " Do not search the web for the local clock."
         " For news, weather, sports scores, local businesses, current events, time-sensitive facts, or requests "
         "to look online, call self__web__search with a self-contained query including relevant location and date "
         "range. Never claim you lack internet access before trying this tool. If it fails, say the live lookup "
@@ -508,6 +510,10 @@ OpenaiProtocol::~OpenaiProtocol()
         worker_task_ = nullptr;
     }
     CloseLiveWebSocket();
+    if (wake_candidate_) {
+        wake_activation::update(wake_candidate_->id, wake_activation::Outcome::Cancelled);
+        if (wake_candidate_->test != wake_activation::Test::None) wake_activation::finish_test(wake_candidate_->id);
+    }
     if (worker_task_stack_) {
         heap_caps_free(worker_task_stack_);
         worker_task_stack_ = nullptr;
@@ -892,22 +898,76 @@ void OpenaiProtocol::EmitEmotion(const std::string& emotion)
 }
 
 bool OpenaiProtocol::ConfirmWakeWord(std::string phrase, std::vector<int16_t> pcm,
-                                     std::function<bool()> is_current, std::function<void(bool)> on_result)
+                                     std::function<bool()> is_current, std::function<void(bool, uint32_t)> on_result)
 {
-    if (pcm.empty() || !worker_task_ || !hal_openai::has_api_key()) return false;
+    using wake_activation::Outcome;
+    const auto id = wake_activation::candidate();
+    auto req = wake_activation::request();
+    if (!req.tuning.verify_transcription) {
+        if (wake_activation::testing()) {
+            wake_activation::update(id, Outcome::Busy);
+            return false;
+        }
+        if (worker_stopping_.load() || !is_current() || robot_dance::is_active() ||
+            !wake_activation::same_model(req.model_generation)) {
+            wake_activation::update(id, Outcome::Cancelled);
+            return false;
+        }
+        wake_activation::update(id, Outcome::LocalOnly);
+        if (on_result) on_result(true, id);
+        return true;
+    }
+    if (pcm.empty()) {
+        ESP_LOGW(TAG, "Wake check skipped: empty audio");
+        wake_activation::update(id, Outcome::EmptyClip);
+        return false;
+    }
+    if (!worker_task_ || !req.provider.ready()) {
+        ESP_LOGW(TAG, "Wake check skipped: transcription unavailable");
+        wake_activation::update(id, Outcome::Unavailable);
+        return false;
+    }
     const auto now = esp_timer_get_time();
     {
         std::lock_guard<std::mutex> lock(audio_mutex_);
-        if (wake_candidate_ || now < next_wake_request_us_) return false;
-        wake_candidate_.emplace(WakeCandidate{std::move(phrase), std::move(pcm), now + kWakeConfirmDeadlineUs,
-                                              std::move(is_current), std::move(on_result)});
+        const bool busy = wake_candidate_ || wake_activation::testing();
+        if (busy || now < next_wake_request_us_) {
+            ESP_LOGI(TAG, "Wake check skipped: %s", busy ? "busy" : "cooldown");
+            wake_activation::update(id, busy ? Outcome::Busy : Outcome::Cooldown);
+            return false;
+        }
+        const auto deadline = now + static_cast<int64_t>(req.tuning.timeout_ms) * 1000;
+        wake_candidate_.emplace(WakeCandidate{std::move(phrase), std::move(pcm), deadline,
+                                              std::move(is_current), std::move(on_result), id, std::move(req)});
+        wake_activation::update(id, Outcome::Queued);
     }
     xEventGroupSetBits(worker_events_, kEventConfirmWakeWord);
     return true;
 }
 
+void OpenaiProtocol::QueueWakeTest(uint32_t id, std::string phrase, std::function<bool()> is_current,
+                                   wake_activation::Request req)
+{
+    using namespace wake_activation;
+    const auto test = test_kind(id);
+    if (test == Test::None) return;
+    const bool ready = test == Test::Connection ? tls_endpoint::valid_base_url(req.provider.url)
+                                                : req.provider.ready();
+    std::lock_guard lock(audio_mutex_);
+    if (!worker_task_ || !ready || wake_candidate_) {
+        update(id, wake_candidate_ ? Outcome::Busy : Outcome::Unavailable);
+        finish_test(id);
+        return;
+    }
+    const auto deadline = esp_timer_get_time() + static_cast<int64_t>(req.tuning.timeout_ms) * 1000;
+    wake_candidate_.emplace(WakeCandidate{std::move(phrase), {}, deadline, std::move(is_current),
+                                          {}, id, std::move(req), test});
+    xEventGroupSetBits(worker_events_, kEventConfirmWakeWord);
+}
+
 void OpenaiProtocol::ProcessWakeCandidate()
 {
+    using namespace wake_activation;
     auto candidate = [this]() {
         std::lock_guard<std::mutex> lock(audio_mutex_);
         // Keep the slot occupied while the worker is transcribing this clip.
@@ -917,20 +977,57 @@ void OpenaiProtocol::ProcessWakeCandidate()
     std::string error;
     bool confirmed = false;
     const auto now = esp_timer_get_time();
-    if (now < candidate.deadline_us && candidate.is_current() && !robot_dance::is_active()) {
-        {
-            std::lock_guard<std::mutex> lock(audio_mutex_);
-            next_wake_request_us_ = now + kWakeRequestIntervalUs;
+    const auto current = [&] {
+        return !worker_stopping_.load() && candidate.is_current() && !robot_dance::is_active() &&
+               same_model(candidate.request.model_generation);
+    };
+    if (!current()) {
+        update(candidate.id, Outcome::Cancelled);
+    } else if (now >= candidate.deadline_us) {
+        update(candidate.id, Outcome::Timeout);
+    } else if (candidate.test == Test::Connection) {
+        const auto& url = candidate.request.provider.url;
+        auto* client = create_https_post(url, error, std::max<int64_t>(1, (candidate.deadline_us - now) / 1000));
+        bool configured = client && esp_http_client_set_method(client, HTTP_METHOD_HEAD) == ESP_OK;
+        if (configured && candidate.request.provider.custom) {
+            configured = esp_http_client_set_url(client, (url + kWakeSpeakerQuery).c_str()) == ESP_OK;
         }
-        confirmed = TranscribeWav(candidate.pcm, transcript, error, &candidate) &&
-                    wake_phrase::matches(transcript, candidate.phrase);
-        ESP_LOGI(TAG, "Wake word confirmation: %s", confirmed ? "accepted" : "rejected");
+        clip_levels(candidate.id, {}, candidate.request.provider.custom);
+        update(candidate.id, Outcome::Connecting);
+        const bool connected = configured && esp_http_client_open(client, 0) == ESP_OK;
+        if (client) esp_http_client_cleanup(client);
+        update(candidate.id, !current() ? Outcome::Cancelled : esp_timer_get_time() >= candidate.deadline_us
+               ? Outcome::Timeout : connected ? Outcome::ConnectionOk : Outcome::ConnectFailed);
+    } else {
+        if (candidate.test == Test::Transcription) {
+            candidate.pcm = record_test(candidate.id, current);
+            candidate.deadline_us = esp_timer_get_time() + static_cast<int64_t>(candidate.request.tuning.timeout_ms) * 1000;
+        } else {
+            std::lock_guard<std::mutex> lock(audio_mutex_);
+            next_wake_request_us_ = now + static_cast<int64_t>(candidate.request.tuning.cooldown_ms) * 1000;
+        }
+        const auto clip = prepare_clip(candidate.pcm.data(), candidate.pcm.size(), candidate.request.tuning.normalize);
+        clip_levels(candidate.id, clip, candidate.request.provider.custom);
+        if (!current()) {
+            update(candidate.id, Outcome::Cancelled);
+        } else if (candidate.pcm.empty()) {
+            update(candidate.id, Outcome::EmptyClip);
+        } else {
+            ESP_LOGI(TAG, "Checking local wake candidate (%u ms of audio)", clip.duration_ms);
+            if (TranscribeWav(candidate.pcm, transcript, error, &candidate)) {
+                wake_activation::transcript(candidate.id, transcript);
+                confirmed = current() && wake_phrase::matches(transcript, candidate.phrase);
+                update(candidate.id, confirmed ? Outcome::Matched : current() ? Outcome::Mismatch : Outcome::Cancelled);
+                ESP_LOGI(TAG, "Wake word confirmation: %s", confirmed ? "accepted" : "rejected");
+            }
+        }
     }
     {
         std::lock_guard<std::mutex> lock(audio_mutex_);
         wake_candidate_.reset();
     }
-    if (!worker_stopping_.load()) candidate.on_result(confirmed);
+    if (candidate.test != Test::None) finish_test(candidate.id);
+    if (candidate.on_result && !worker_stopping_.load()) candidate.on_result(confirmed, candidate.id);
 }
 
 void OpenaiProtocol::WorkerLoop()
@@ -2015,20 +2112,32 @@ std::string OpenaiProtocol::SearchWebWithOpenai(const std::string& arguments)
 bool OpenaiProtocol::TranscribeWav(const std::vector<int16_t>& pcm, std::string& out_text, std::string& out_error,
                                    const WakeCandidate* wake_candidate)
 {
+    using wake_activation::Outcome;
     const auto cancelled = [this, wake_candidate]() {
-        return wake_candidate ? worker_stopping_.load() || !wake_candidate->is_current() || robot_dance::is_active()
+        return wake_candidate ? worker_stopping_.load() || !wake_candidate->is_current() || robot_dance::is_active() ||
+                                    !wake_activation::same_model(wake_candidate->request.model_generation)
                               : abort_requested_.load();
     };
     const auto time_left_ms = [wake_candidate]() {
         if (!wake_candidate) return kHttpTimeoutMs;
         return static_cast<int>(std::max<int64_t>(0, (wake_candidate->deadline_us - esp_timer_get_time()) / 1000));
     };
+    const auto report = [&](Outcome outcome, int status = 0) {
+        if (wake_candidate) wake_activation::update(wake_candidate->id, outcome, status);
+    };
     if (!wake_candidate && live_ws_) {
         CloseLiveWebSocket();
     }
 
-    auto cfg                   = hal_openai::get_config();
-    const std::string url      = cfg.baseUrl + "/audio/transcriptions";
+    wake_activation::Provider provider;
+    if (wake_candidate) {
+        provider = wake_candidate->request.provider;
+    } else {
+        auto cfg = hal_openai::get_config();
+        provider = {false, std::move(cfg.baseUrl), std::move(cfg.sttModel), std::move(cfg.apiKey)};
+    }
+    const std::string url      = provider.url + "/audio/transcriptions";
+    const std::string wake_url = wake_candidate ? url + kWakeSpeakerQuery : "";
     const std::string boundary = "----StackChanOpenAIBoundary7MA4YWxkTrZu0gW";
 
     WavHeader wav_hdr;
@@ -2039,7 +2148,7 @@ bool OpenaiProtocol::TranscribeWav(const std::vector<int16_t>& pcm, std::string&
     std::string part_header;
     part_header += "--" + boundary + "\r\n";
     part_header += "Content-Disposition: form-data; name=\"model\"\r\n\r\n";
-    part_header += cfg.sttModel + "\r\n";
+    part_header += provider.model + "\r\n";
     part_header += "--" + boundary + "\r\n";
     part_header += "Content-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\n";
     part_header += "Content-Type: audio/wav\r\n\r\n";
@@ -2048,13 +2157,14 @@ bool OpenaiProtocol::TranscribeWav(const std::vector<int16_t>& pcm, std::string&
 
     const size_t total_len = part_header.size() + sizeof(WavHeader) + pcm_bytes + part_footer.size();
 
-    std::string auth_hdr  = "Bearer " + cfg.apiKey;
+    std::string auth_hdr  = "Bearer " + provider.key;
     std::string ctype_hdr = "multipart/form-data; boundary=" + boundary;
 
     int status = -1;
     std::string resp;
 
     const int max_attempts = wake_candidate ? 1 : 2;
+    auto failure = Outcome::ConnectFailed;
     for (int attempt = 0; attempt < max_attempts && !cancelled() && time_left_ms() > 0; ++attempt) {
         if (attempt > 0) {
             ESP_LOGW(TAG, "Retrying Whisper STT request (attempt %d, free internal SRAM=%u)...", attempt + 1,
@@ -2064,10 +2174,20 @@ bool OpenaiProtocol::TranscribeWav(const std::vector<int16_t>& pcm, std::string&
 
         auto* client = create_https_post(url, out_error, std::max(1, time_left_ms()));
         if (!client) continue;
+        // Validate the configured endpoint as usual, then add the fixed wake
+        // query to that same destination before attaching credentials.
+        if (wake_candidate && esp_http_client_set_url(client, wake_url.c_str()) != ESP_OK) {
+            esp_http_client_cleanup(client);
+            break;
+        }
 
-        esp_http_client_set_header(client, "Authorization", auth_hdr.c_str());
+        if (!wake_candidate || !provider.key.empty()) {
+            esp_http_client_set_header(client, "Authorization", auth_hdr.c_str());
+        }
         esp_http_client_set_header(client, "Content-Type", ctype_hdr.c_str());
 
+        wake_leds::RemoteCheck checking(wake_candidate ? wake_candidate->deadline_us : 0);
+        report(Outcome::Connecting);
         esp_err_t err = esp_http_client_open(client, total_len);
         if (err != ESP_OK) {
             out_error = std::string("STT connect failed: ") + esp_err_to_name(err);
@@ -2075,6 +2195,7 @@ bool OpenaiProtocol::TranscribeWav(const std::vector<int16_t>& pcm, std::string&
             continue;
         }
 
+        report(Outcome::Connected);
         auto write_all = [&](const char* data, size_t len) -> bool {
             size_t sent = 0;
             while (sent < len && !cancelled() && time_left_ms() > 0) {
@@ -2093,12 +2214,14 @@ bool OpenaiProtocol::TranscribeWav(const std::vector<int16_t>& pcm, std::string&
                         write_all(part_footer.data(), part_footer.size());
 
         if (!write_ok) {
+            failure = Outcome::UploadFailed;
             out_error = "Failed to upload audio to OpenAI";
             esp_http_client_close(client);
             esp_http_client_cleanup(client);
             continue;
         }
 
+        report(Outcome::Uploaded);
         esp_http_client_set_timeout_ms(client, kHttpReadPollMs);
         const int64_t hdr_ret = read_until_ready(cancelled, time_left_ms(),
                                                  [&]() { return esp_http_client_fetch_headers(client); });
@@ -2106,28 +2229,58 @@ bool OpenaiProtocol::TranscribeWav(const std::vector<int16_t>& pcm, std::string&
 
         resp.clear();
         char buf[512];
+        bool read_error = hdr_ret < 0;
+        bool too_large = false;
         while (hdr_ret >= 0 && time_left_ms() > 0) {
+            // ESP-IDF can cache the whole body while fetching headers. Always
+            // drain that cache even when the network transfer is complete.
             int r = read_until_ready(cancelled, time_left_ms(),
                                      [&]() { return esp_http_client_read(client, buf, sizeof(buf)); });
-            if (r <= 0) break;
+            if (r <= 0) {
+                read_error |= r < 0;
+                break;
+            }
             if (resp.size() + r < 16384) resp.append(buf, r);
+            else {
+                too_large = true;
+                if (wake_candidate) break;
+            }
         }
 
+        if (wake_candidate && status >= 200 && status < 300 &&
+            (esp_http_client_is_chunked_response(client) || esp_http_client_get_content_length(client) >= 0)) {
+            read_error |= !esp_http_client_is_complete_data_received(client);
+        }
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
 
         if (hdr_ret >= 0 && status > 0) {
+            if (wake_candidate) {
+                report(Outcome::Answered, status);
+                if (status >= 200 && status < 300 && (read_error || too_large)) {
+                    failure = too_large ? Outcome::InvalidJson : Outcome::ReadFailed;
+                    status = -1;
+                }
+            }
             break;
         }
+        failure = Outcome::ReadFailed;
         ESP_LOGW(TAG, "Whisper HTTP fetch_headers=%lld status=%d (free internal=%u)",
                  static_cast<long long>(hdr_ret), status,
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
     }
 
-    if (cancelled() || time_left_ms() == 0) return false;
+    if (cancelled() || time_left_ms() == 0) {
+        report(cancelled() ? Outcome::Cancelled : Outcome::Timeout);
+        return false;
+    }
     if (!wake_candidate) ESP_LOGI(TAG, "Whisper HTTP status=%d, body=%s", status, resp.c_str());
 
     if (status < 200 || status >= 300) {
+        if (wake_candidate) {
+            report(status > 0 ? Outcome::HttpError : failure, status > 0 ? status : 0);
+            return false;
+        }
         out_error   = "STT HTTP " + std::to_string(status);
         cJSON* root = cJSON_Parse(resp.c_str());
         if (root) {
@@ -2142,16 +2295,27 @@ bool OpenaiProtocol::TranscribeWav(const std::vector<int16_t>& pcm, std::string&
         return false;
     }
 
-    cJSON* root = cJSON_Parse(resp.c_str());
+    cJSON* root = wake_candidate ? cJSON_ParseWithLengthOpts(resp.c_str(), resp.size() + 1, nullptr, true)
+                                 : cJSON_Parse(resp.c_str());
     if (!root) {
+        report(Outcome::InvalidJson);
         out_error = "Invalid STT JSON response";
         return false;
     }
     cJSON* text_item = cJSON_GetObjectItem(root, "text");
+    const bool has_text = cJSON_IsObject(root) && cJSON_IsString(text_item) && text_item->valuestring;
     if (cJSON_IsString(text_item) && text_item->valuestring) {
         out_text = text_item->valuestring;
     }
     cJSON_Delete(root);
+    if (wake_candidate && !has_text) {
+        report(Outcome::MissingText);
+        return false;
+    }
+    if (wake_candidate && out_text.find_first_not_of(" \t\r\n") == std::string::npos) {
+        report(Outcome::EmptyText);
+        return false;
+    }
     return true;
 }
 

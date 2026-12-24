@@ -4,10 +4,12 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hal.h"
+#include "wake_activation.h"
 #include "idle_camera_tracker.h"
 #include "hal_openai.h"
 #include "hal_sd_backup.h"
 #include "hal_toggles.h"
+#include "app_build_identity.h"
 #include <memory>
 #include <mooncake_log.h>
 #include <nvs_flash.h>
@@ -56,6 +58,7 @@ void Hal::init()
 #include <freertos/task.h>
 #include <system_info.h>
 #include <esp_ota_ops.h>
+#include <esp_log.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <esp_mac.h>
@@ -122,9 +125,22 @@ static void _confirm_ota_image_if_stable()
     }
 }
 
+static void report_boot_identity()
+{
+    // Agent.ai can start directly, skipping the Mooncake status loop.
+    // Repeat briefly so a reconnecting USB host can identify this boot.
+    static uint32_t next_ms = 20000;
+    const uint32_t now = GetHAL().millis();
+    if (now >= next_ms && now <= 60000) {
+        next_ms = now + 10000;
+        ESP_LOGI("HAL", "StackChan boot ready: %s", app_build_identity().data());
+    }
+}
+
 void Hal::updateHeapStatusLog()
 {
     _confirm_ota_image_if_stable();
+    report_boot_identity();
 
     static uint32_t last_log_tick = 0;
     if (millis() - last_log_tick < 10000) {
@@ -152,11 +168,17 @@ void Hal::xiaozhi_board_init()
 static void _stackchan_update_task(void* param)
 {
     bool is_setup_done = false;
+    uint32_t last_diagnostic_check = 0;
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(20));
 
         tools::update_reminders();
+        const auto now = GetHAL().millis();
+        if (now - last_diagnostic_check >= 1000) {
+            last_diagnostic_check = now;
+            wake_activation::expire_diagnostics();
+        }
 
         LvglLockGuard lock;
 
@@ -164,13 +186,14 @@ static void _stackchan_update_task(void* param)
             vTaskDelay(pdMS_TO_TICKS(10));
         }
 
-        hal_openai::update_thinking_heartbeat_leds();
+        hal_openai::update_status_leds();
         GetStackChan().update();
 
         if (!hal_bridge::is_xiaozhi_ready()) {
             continue;
         }
 
+        report_boot_identity();
         if (!is_setup_done) {
             // Setup when xiaozhi ready
             GetHAL().startSntp();

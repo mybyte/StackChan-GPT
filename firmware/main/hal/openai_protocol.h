@@ -7,6 +7,7 @@
 
 #include <protocol.h>
 #include <web_socket.h>
+#include "wake_activation.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <freertos/task.h>
@@ -36,7 +37,8 @@ public:
     void SendAbortSpeaking(AbortReason reason) override;
     void SendMcpMessage(const std::string& message) override;
     bool ConfirmWakeWord(std::string phrase, std::vector<int16_t> pcm,
-                         std::function<bool()> is_current, std::function<void(bool)> on_result);
+                         std::function<bool()> is_current, std::function<void(bool, uint32_t)> on_result);
+    void QueueWakeTest(uint32_t id, std::string phrase, std::function<bool()> is_current, wake_activation::Request req);
 
 protected:
     bool SendText(const std::string& text) override;
@@ -53,7 +55,10 @@ private:
         std::vector<int16_t> pcm;
         int64_t deadline_us;
         std::function<bool()> is_current;
-        std::function<void(bool)> on_result;
+        std::function<void(bool, uint32_t)> on_result;
+        uint32_t id;
+        wake_activation::Request request;
+        wake_activation::Test test = wake_activation::Test::None;
     };
 
     static constexpr EventBits_t kEventProcessUtterance = (1 << 0);

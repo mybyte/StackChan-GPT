@@ -8,6 +8,7 @@
 namespace openai_prompt {
 
 // Empty until the device has a plausible RTC or network time.
+std::string local_date_time(std::time_t now = std::time(nullptr));
 std::string time_prefix(std::time_t now = std::time(nullptr));
 
 // Both builders borrow the supplied instructions until the JSON is deleted.

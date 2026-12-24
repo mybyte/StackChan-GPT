@@ -42,6 +42,10 @@ inline constexpr char kAdminHead[] = R"html(
   p.sub { margin:0 0 18px; color:var(--muted); font-size:14px; }
   label { display:block; font-size:13px; font-weight:600; margin:12px 0 6px; color:#cbd5e1; }
   input, select, textarea { width:100%; padding:10px 12px; border-radius:10px; border:1px solid var(--border); background:#0f172a; color:var(--text); font-size:14px; }
+  #activationPanel input[type=checkbox] { width:auto; }
+  #activationPanel input[type=range] { padding:0; }
+  #activationMeter { width:100%; }
+  #activationHistory li { margin-bottom:.65em; overflow-wrap:anywhere; }
   textarea { min-height:200px; resize:vertical; line-height:1.5; }
   #promptBytes { display:block; font-size:12px; color:var(--muted); text-align:right; }
   .row { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
@@ -187,6 +191,107 @@ inline constexpr auto kWebPortalHtml = admin_page(kAdminHead, R"html(
       </fieldset>
       <div id="wakeStatus" role="status"></div>
     </form>
+    <section class="card" aria-labelledby="activationTitle">
+      <h2 id="activationTitle">Activation</h2>
+      <details id="activationPanel">
+        <summary>Tuning, wake service and diagnostics</summary>
+        <p id="activationPhrase" class="sub"></p>
+        <fieldset id="activationTuning" disabled>
+          <div class="row">
+            <div>
+              <label for="gateDb">Noise gate <output id="gateValue"></output></label>
+              <input id="gateDb" type="range" min="-6" max="24" value="0">
+              <p class="sub">Lower for quieter speech. Raise if background noise triggers yellow.</p>
+            </div>
+            <div>
+              <label for="sensitivity">Wake word sensitivity <output id="sensitivityValue"></output></label>
+              <input id="sensitivity" type="range" min="0" max="100" value="50">
+              <p class="sub">Higher makes it easier to reach purple and can send more clips.</p>
+            </div>
+          </div>
+          <div class="row">
+            <div>
+              <label for="highPassHz">High-pass <output id="highPassValue"></output></label>
+              <input id="highPassHz" type="range" min="0" max="1500" step="25" value="0">
+              <p class="sub">Attenuates frequencies below the cutoff.</p>
+            </div>
+            <div>
+              <label for="lowPassHz">Low-pass <output id="lowPassValue"></output></label>
+              <input id="lowPassHz" type="range" min="0" max="7800" step="100" value="0">
+              <p class="sub">Attenuates frequencies above the cutoff.</p>
+            </div>
+          </div>
+          <label for="wakeVerification">Wake verification</label>
+          <select id="wakeVerification">
+            <option value="transcription">Local model + transcription</option>
+            <option value="local">Local model only</option>
+          </select>
+          <p class="sub">Local-only mode skips the wake audio upload and may wake on similar sounds.</p>
+          <label><input id="normalize" type="checkbox"> Normalize wake audio before sending</label>
+          <div class="row">
+            <div>
+              <label for="wakeTimeout">Confirmation timeout in seconds</label>
+              <input id="wakeTimeout" type="number" min="2" max="12" step=".1" value="4.5">
+            </div>
+            <div>
+              <label for="wakeCooldown">Cooldown in seconds</label>
+              <input id="wakeCooldown" type="number" min="1" max="15" step=".1" value="3">
+            </div>
+          </div>
+          <button type="button" id="activationPreset">Preview sensitivity 75, normalization on, 8 s timeout</button>
+          <div class="row">
+            <button type="button" id="activationSave" class="btn-primary">Save tuning</button>
+            <button type="button" id="activationRevert">Revert</button>
+            <button type="button" id="activationDefaults">Preview defaults</button>
+          </div>
+          <p class="sub">Previews apply for two minutes. Saving keeps the settings after restart.</p>
+        </fieldset>
+        <div id="activationMessage" role="status"></div>
+
+        <h3>Wake transcription service</h3>
+        <form id="wakeProviderForm" method="post">
+          <fieldset id="wakeProviderFields" disabled>
+            <label for="wakeServiceMode">Service used to check the wake phrase</label>
+            <select id="wakeServiceMode">
+              <option value="main">Use main transcription settings</option>
+              <option value="custom">Use separate wake service</option>
+            </select>
+            <div id="wakeCustomFields" hidden>
+              <label for="wakeServiceUrl">HTTPS base URL</label>
+              <input id="wakeServiceUrl" type="url" maxlength="512">
+              <label for="wakeServiceModel">Transcription model</label>
+              <input id="wakeServiceModel" maxlength="128">
+              <label for="wakeServiceKey">Wake service API key</label>
+              <input id="wakeServiceKey" type="password" maxlength="1024" autocomplete="new-password">
+              <label><input id="wakeServiceNoKey" type="checkbox"> Use without an API key</label>
+              <p id="wakeKeyHint" class="sub"></p>
+            </div>
+            <div class="row">
+              <button type="submit" class="btn-primary">Save service</button>
+              <button id="wakeProviderClear" type="button">Clear separate service</button>
+            </div>
+          </fieldset>
+        </form>
+        <div id="wakeProviderMessage" role="status"></div>
+        <button id="activationReload" type="button">Reload tuning and service settings</button>
+
+        <h3>Test and diagnose</h3>
+        <p id="activationDestination" class="sub"></p>
+        <p class="sub">Connection test checks TLS. The transcription test records one short clip on the robot after a countdown and sends it to the saved service. The provider may retain the clip.</p>
+        <label><input id="activationTranscript" type="checkbox"> Show the test transcript for one minute</label>
+        <div class="row">
+          <button type="button" id="activationConnect" disabled>Test connection</button>
+          <button type="button" id="activationRecord" disabled>Test wake transcription</button>
+          <button type="button" id="activationCancel" disabled>Cancel test</button>
+        </div>
+        <div id="activationTestMessage" role="status"></div>
+        <p><label for="activationMeter">Microphone level</label>
+          <meter id="activationMeter" min="-90" max="0" value="-90"></meter>
+          <span id="activationLevels" class="sub"></span></p>
+        <p id="activationCounts" class="sub"></p>
+        <ol id="activationHistory"></ol>
+      </details>
+    </section>
     <form id="cfgForm" method="post">
     <fieldset id="settings" disabled>
       <label for="wakeWord">Device name</label>
@@ -255,6 +360,19 @@ inline constexpr auto kWebPortalHtml = admin_page(kAdminHead, R"html(
     </form>
     <div id="promptStatus" role="status">Reading microSD...</div>
   </section>
+  <section class="card" aria-labelledby="firmwareTitle">
+    <h2 id="firmwareTitle">Firmware update</h2>
+    <p id="firmwareVersion" class="sub"></p>
+    <form id="firmwareForm" method="post">
+      <fieldset id="firmwareControls" disabled>
+        <label for="firmwareFile">Application binary (.bin)</label>
+        <input id="firmwareFile" type="file" accept=".bin" required aria-describedby="firmwareHint">
+        <p id="firmwareHint" class="sub">Use the stack-chan.bin from your firmware build. Keep StackChan powered during the update.</p>
+        <button id="firmwareUpload" type="submit" class="btn-primary">Upload and restart</button>
+      </fieldset>
+    </form>
+    <div id="firmwareStatus" role="status">Checking firmware update support...</div>
+  </section>
   <section class="card" aria-labelledby="nvsTitle">
     <button id="refreshNvs" type="button" aria-label="Refresh storage usage">Refresh</button>
     <h2 id="nvsTitle">Settings storage (NVS)</h2>
@@ -321,6 +439,38 @@ async function refreshNvs() {
   }
 }
 byId('refreshNvs').addEventListener('click', refreshNvs);
+const firmwareControls = byId('firmwareControls');
+const firmwareStatus = byId('firmwareStatus');
+let firmwareMaxBytes = 0;
+async function loadFirmwareInfo() {
+  try {
+    const {version, maxBytes} = await request('/api/firmware');
+    byId('firmwareVersion').textContent = 'Installed version ' + version;
+    firmwareMaxBytes = maxBytes;
+    firmwareControls.disabled = !maxBytes;
+    firmwareStatus.textContent = maxBytes ? '' : 'No inactive OTA application slot is available.';
+  } catch (error) {
+    firmwareStatus.textContent = 'Could not check firmware update support. ' + error.message;
+  }
+}
+byId('firmwareForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  const file = byId('firmwareFile').files[0];
+  if (firmwareControls.disabled || !file) return;
+  if (!/\.bin$/i.test(file.name) || !file.size || file.size > firmwareMaxBytes) {
+    firmwareStatus.textContent = 'Choose a stack-chan.bin up to ' + firmwareMaxBytes.toLocaleString() + ' bytes.';
+    return;
+  }
+  firmwareControls.disabled = true;
+  firmwareStatus.textContent = 'Uploading and verifying firmware...';
+  try {
+    const result = await request('/api/firmware', file);
+    firmwareStatus.textContent = result.message + ' Reload this page and sign in once it is back online.';
+  } catch (error) {
+    firmwareStatus.textContent = error.message;
+    firmwareControls.disabled = false;
+  }
+});
 const wakeFile = byId('wakeFile');
 const wakeUpload = byId('wakeUpload');
 const wakeStatus = byId('wakeStatus');
@@ -464,8 +614,224 @@ byId('logout').addEventListener('click', () => run('logout', 'logoutStatus', asy
   location.replace('/');
   return 'Signed out.';
 }));
+const activationPanel = byId('activationPanel');
+let activationRevision;
+let activationTestId = 0;
+let activationTimer;
+let activationLoaded = false;
+let activationOperations = Promise.resolve();
+let activationPollGeneration = 0;
+let activationSavedDestination = '';
+const activationFields = ['gateDb', 'sensitivity', 'highPassHz', 'lowPassHz',
+                          'wakeVerification', 'normalize', 'wakeTimeout', 'wakeCooldown'];
+function tuningLabels() {
+  byId('gateValue').textContent = byId('gateDb').value + ' dB';
+  byId('sensitivityValue').textContent = byId('sensitivity').value;
+  for (const name of ['highPass', 'lowPass']) {
+    const hz = Number(byId(name + 'Hz').value);
+    byId(name + 'Value').textContent = hz ? hz + ' Hz' : 'Off';
+  }
+}
+function drawTuning(data) {
+  activationRevision = data.revision;
+  const t = data.effective;
+  byId('gateDb').value = t.gateDb;
+  byId('sensitivity').value = t.sensitivity;
+  byId('highPassHz').value = t.highPassHz ?? 0;
+  byId('lowPassHz').value = t.lowPassHz ?? 0;
+  byId('wakeVerification').value = t.verifyTranscription === false ? 'local' : 'transcription';
+  byId('normalize').checked = t.normalize;
+  byId('wakeTimeout').value = t.timeoutMs / 1000;
+  byId('wakeCooldown').value = t.cooldownMs / 1000;
+  for (const id of ['gateDb', 'sensitivity', 'highPassHz', 'lowPassHz', 'activationPreset']) {
+    byId(id).disabled = !data.tunable;
+  }
+  byId('activationPhrase').textContent = data.phrase + (data.tunable ? '' : ' · Local tuning unavailable');
+  byId('activationTuning').disabled = false;
+  tuningLabels();
+}
+function drawWakeService(data) {
+  activationRevision = data.revision;
+  byId('wakeServiceMode').value = data.custom ? 'custom' : 'main';
+  byId('wakeServiceUrl').value = data.url;
+  byId('wakeServiceModel').value = data.model;
+  byId('wakeServiceKey').value = '';
+  byId('wakeServiceNoKey').checked = Boolean(data.url && !data.keyConfigured);
+  byId('wakeServiceKey').disabled = byId('wakeServiceNoKey').checked;
+  byId('wakeKeyHint').textContent = data.keyConfigured
+    ? 'A key is saved. Enter a new key when changing the address.'
+    : 'Enter a service key or select the option for a service that accepts unauthenticated HTTPS.';
+  byId('wakeCustomFields').hidden = !data.custom;
+  activationSavedDestination = data.destination;
+  byId('activationDestination').textContent = 'Saved destination · ' + (data.destination || 'Unavailable');
+  byId('wakeProviderFields').disabled = false;
+}
+function activationAction(status, action) {
+  activationOperations = activationOperations.then(async () => {
+    try { byId(status).textContent = await action(); }
+    catch (error) { byId(status).textContent = error.message; }
+  });
+  return activationOperations;
+}
+async function changeTuning(action, preset) {
+  return activationAction('activationMessage', async () => {
+    const payload = {
+      action, revision:activationRevision, gateDb:Number(byId('gateDb').value),
+      sensitivity:Number(byId('sensitivity').value), normalize:byId('normalize').checked,
+      highPassHz:Number(byId('highPassHz').value), lowPassHz:Number(byId('lowPassHz').value),
+      verifyTranscription:byId('wakeVerification').value !== 'local',
+      timeoutMs:Math.round(Number(byId('wakeTimeout').value) * 1000),
+      cooldownMs:Math.round(Number(byId('wakeCooldown').value) * 1000)
+    };
+    if ((action === 'save' || action === 'preview') && payload.lowPassHz && payload.highPassHz >= payload.lowPassHz) {
+      throw Error('High-pass frequency must be below the low-pass frequency.');
+    }
+    if (preset) Object.assign(payload, {sensitivity:75, normalize:true, timeoutMs:8000});
+    const result = await request('/api/activation', payload);
+    // Keep an edit made while the previous preview was sending.
+    const snapshot = activationFields.map(id => id === 'normalize' ? byId(id).checked : byId(id).value);
+    drawTuning(result);
+    if (action === 'preview' && !preset) {
+      activationFields.forEach((id, i) => {
+        if (id === 'normalize') byId(id).checked = snapshot[i];
+        else byId(id).value = snapshot[i];
+      });
+      tuningLabels();
+    }
+    return result.preview ? 'Preview active for two minutes.' : 'Saved tuning active.';
+  });
+}
+async function changeWakeService(clear) {
+  return activationAction('wakeProviderMessage', async () => {
+    const result = await request('/api/activation/provider', {
+      clear, revision:activationRevision, custom:byId('wakeServiceMode').value === 'custom',
+      url:byId('wakeServiceUrl').value, model:byId('wakeServiceModel').value, key:byId('wakeServiceKey').value,
+      noKey:byId('wakeServiceNoKey').checked
+    });
+    drawWakeService(result);
+    return clear ? 'Separate service cleared.' : 'Wake service saved.';
+  });
+}
+const displayDb = value => Number(value).toFixed(0) + ' dBFS';
+function drawActivationStatus(data) {
+  const {counts} = data;
+  byId('activationMeter').value = data.inputDb;
+  byId('activationLevels').textContent = data.ready
+    ? (data.speech ? 'Speech · ' : '') + displayDb(data.inputDb) +
+      ' · background ' + displayDb(data.backgroundDb) + ' · gate ' + displayDb(data.gateDb)
+    : 'Waiting for wake audio';
+  byId('activationCounts').textContent =
+    counts.speech + ' speech events · ' + counts.localPasses + ' local passes (' + counts.quietHits +
+    ' without yellow) · ' + counts.requests + ' remote requests · ' + counts.accepted +
+    ' confirmed · ' + counts.listening + ' listening';
+  byId('activationCancel').disabled = !data.testId;
+  byId('activationConnect').disabled = byId('activationRecord').disabled = !!data.testId || !activationSavedDestination;
+  const rows = data.attempts.map(a => {
+    const row = document.createElement('li');
+    const parts = ['#' + a.id + (a.manual ? ' · Test' : '') + ' · ' + a.outcome, a.elapsedMs + ' ms'];
+    if (a.httpStatus) parts.push('HTTP ' + a.httpStatus);
+    if (a.pair) {
+      const p = a.pair;
+      const n = value => Number(value).toFixed(2);
+      parts.push(n(p.first) + ' / ' + n(p.firstCutoff) + ', ' + n(p.second) + ' / ' + n(p.secondCutoff) +
+        ' (score / cutoff, margin ' + n(p.margin) + (p.filtered ? ', treble filter active)' : ')'));
+    }
+    if (a.clip) parts.push(a.clip.durationMs + ' ms audio · ' + displayDb(a.clip.inputDb) + ' → ' +
+      displayDb(a.clip.outputDb) + ' · peak ' + displayDb(a.clip.peakDb) +
+      ' · ' + a.clip.clipped + ' clipped samples' + (a.clip.trailingSpeech ? ' · speech at clip end' : ''));
+    if (a.ledOverride) parts.push('LED override active');
+    if (a.transcript && byId('activationTranscript').checked) parts.push('“' + a.transcript + '”');
+    if (a.stages.length > 1) parts.push(a.stages.join(' → '));
+    row.textContent = parts.join(' · ');
+    return row;
+  });
+  byId('activationHistory').replaceChildren(...rows);
+  const test = data.attempts.find(a => a.id === (activationTestId || data.testId));
+  if (test) byId('activationTestMessage').textContent = test.outcome;
+}
+async function pollActivation(generation) {
+  if (!activationPanel.open || generation !== activationPollGeneration) return;
+  try {
+    if (!document.hidden) {
+      const status = await request('/api/activation/status');
+      if (generation === activationPollGeneration) drawActivationStatus(status);
+    }
+  } catch (error) {
+    if (generation === activationPollGeneration) byId('activationTestMessage').textContent = error.message;
+  } finally {
+    if (generation === activationPollGeneration) {
+      activationTimer = setTimeout(() => pollActivation(generation), 500);
+    }
+  }
+}
+async function activationTest(action) {
+  await activationAction('activationTestMessage', async () => {
+    const result = await request('/api/activation/test', {
+      action, showTranscript:byId('activationTranscript').checked, destination:activationSavedDestination
+    });
+    if (result.testId) activationTestId = result.testId;
+    return result.testId ? 'Test queued.' : 'Test stopped.';
+  });
+}
+function clearTestTranscript() {
+  byId('activationTranscript').checked = false;
+  byId('activationHistory').replaceChildren();
+  fetch('/api/activation/test', {
+    method:'POST', headers:{'Content-Type':'application/json', 'X-StackChan':'1'},
+    body:JSON.stringify({action:'hideTranscript'}), keepalive:true
+  }).catch(() => {});
+}
+activationPanel.addEventListener('toggle', async () => {
+  const generation = ++activationPollGeneration;
+  clearTimeout(activationTimer);
+  if (!activationPanel.open) {
+    if (byId('activationTranscript').checked) clearTestTranscript();
+    return;
+  }
+  try {
+    if (!activationLoaded) {
+      drawTuning(await request('/api/activation'));
+      drawWakeService(await request('/api/activation/provider'));
+      activationLoaded = true;
+    }
+    pollActivation(generation);
+  } catch (error) { byId('activationMessage').textContent = error.message; }
+});
+activationFields.forEach(id => {
+  byId(id).addEventListener('input', tuningLabels);
+  byId(id).addEventListener('change', () => changeTuning('preview'));
+});
+byId('activationPreset').addEventListener('click', () => changeTuning('preview', true));
+byId('activationSave').addEventListener('click', () => changeTuning('save'));
+byId('activationRevert').addEventListener('click', () => changeTuning('revert'));
+byId('activationDefaults').addEventListener('click', () => changeTuning('defaults'));
+byId('activationReload').addEventListener('click', () => activationAction('activationMessage', async () => {
+  drawTuning(await request('/api/activation'));
+  drawWakeService(await request('/api/activation/provider'));
+  return 'Settings reloaded.';
+}));
+byId('wakeServiceMode').addEventListener('change', () => {
+  byId('wakeCustomFields').hidden = byId('wakeServiceMode').value !== 'custom';
+});
+byId('wakeServiceNoKey').addEventListener('change', () => {
+  const key = byId('wakeServiceKey');
+  key.disabled = byId('wakeServiceNoKey').checked;
+  if (key.disabled) key.value = '';
+});
+byId('wakeProviderForm').addEventListener('submit', event => { event.preventDefault(); changeWakeService(false); });
+byId('wakeProviderClear').addEventListener('click', () => changeWakeService(true));
+byId('activationConnect').addEventListener('click', () => activationTest('connection'));
+byId('activationRecord').addEventListener('click', () => activationTest('transcription'));
+byId('activationCancel').addEventListener('click', () => activationTest('cancel'));
+byId('activationTranscript').addEventListener('change', () => {
+  if (!byId('activationTranscript').checked) clearTestTranscript();
+});
+window.addEventListener('pagehide', () => {
+  if (byId('activationTranscript').checked) clearTestTranscript();
+});
 loadCfg().catch(error => { byId('keyBadge').textContent = error.message; }).finally(refreshNvs);
 loadPrompt();
+loadFirmwareInfo();
 </script>
 </body>
 </html>

@@ -3,7 +3,7 @@
 
 namespace openai_prompt {
 
-std::string time_prefix(std::time_t now)
+std::string local_date_time(std::time_t now)
 {
     if (now < 1704067200) return {};  // 2024-01-01 UTC
     std::tm local{};
@@ -16,7 +16,13 @@ std::string time_prefix(std::time_t now)
     if (std::strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S%z", &local) != 24) return {};
     std::string iso(stamp);
     iso.insert(22, ":");
-    return "Current local date and time: " + iso + "\n";
+    return iso;
+}
+
+std::string time_prefix(std::time_t now)
+{
+    const auto stamp = local_date_time(now);
+    return stamp.empty() ? std::string{} : "Current local date and time: " + stamp + "\n";
 }
 
 cJSON* system_message(const std::string& instructions)
@@ -41,6 +47,7 @@ std::string delegation_instructions(const std::string& prefix)
     return prefix +
         "You control the StackChan robot hardware tools (head servos, motion, RGB LEDs, camera, speaker,"
         " display). Call the appropriate function tool when requested and return a brief confirmation."
+        " For the robot's local date or time, use self__robot__get_local_time without a web search."
         " For news, weather, sports, local businesses, current facts or online lookups, prefer the"
         " hosted web_search tool; self__web__search is also available. "
         "Give a concise sourced answer and never invent facts when the lookup fails. "

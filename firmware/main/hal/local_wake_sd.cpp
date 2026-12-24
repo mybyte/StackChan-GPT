@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: MIT
 #include "local_wake_store.h"
+#include "wake_leds.h"
 #include "board/sd_card.h"
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#ifdef ESP_PLATFORM
+#include <esp_timer.h>
+#include "wake_activation.h"
+#endif
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -35,6 +40,12 @@ Candidate allocate()
 // the audio path. Only the pointer swap is shared with the AFE task.
 std::mutex model_mutex;
 Candidate detector;
+void publish_model()
+{
+#ifdef ESP_PLATFORM
+    wake_activation::model_changed(detector->fingerprint(), detector->tunable());
+#endif
+}
 #if CONFIG_WAKE_WORD_DISABLED
 const char* fallback = "Disabled";
 #elif CONFIG_USE_CUSTOM_WAKE_WORD
@@ -66,6 +77,7 @@ void load_from_card(const char* mount)
 #ifdef STACKCHAN_HAS_FALLBACK_WAKE_MODEL
         if (candidate->load_image(bundled_model, sizeof(bundled_model))) {
             detector.swap(candidate);
+            publish_model();
             ESP_LOGI("LocalWake", "Loaded bundled wake model");
         } else {
             ESP_LOGW("LocalWake", "Invalid bundled wake model, keeping the built-in detector");
@@ -79,6 +91,7 @@ void load_from_card(const char* mount)
         return;
     }
     detector.swap(candidate);
+    publish_model();
     ESP_LOGI("LocalWake", "Loaded personal wake word from microSD");
 #ifdef STACKCHAN_HAS_FALLBACK_WAKE_MODEL
     if (std::memcmp(detector->image(), bundled_model, sizeof(bundled_model)) == 0) {
@@ -108,6 +121,8 @@ Upload upload(void* source, Reader read)
     {
         std::lock_guard<std::mutex> lock(model_mutex);
         detector.swap(candidate);
+        publish_model();
+        wake_leds::speech(false, 0);
     }
     return Upload::Activated;
 }
@@ -128,12 +143,40 @@ void reset()
 {
     std::lock_guard<std::mutex> lock(model_mutex);
     if (detector) detector->reset();
+    wake_leds::speech(false, 0);
 }
 
-bool feed(const int16_t* pcm, size_t count, std::string& phrase)
+bool feed(const int16_t* pcm, size_t count, std::string& phrase, wake_activation::LocalSettings tuning)
 {
+#ifdef ESP_PLATFORM
+    if (esp_timer_get_time() < 1200LL * 1000000) {
+        static unsigned samples = 0;
+        static int peak = 0;
+        static int64_t power = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const int sample = pcm[i];
+            if (sample > peak) peak = sample;
+            if (-sample > peak) peak = -sample;
+            power += sample * sample;
+        }
+        samples += count;
+        if (samples >= 8000) {
+            ESP_LOGI("WakeMeasure", "samples=%u peak=%d power=%d", samples, peak, int(power / samples));
+            samples = 0;
+            power = 0;
+            peak = 0;
+        }
+    }
+#endif
     std::lock_guard<std::mutex> lock(model_mutex);
-    if (!detector || !detector->feed(pcm, count)) return false;
+    if (!detector) return false;
+    if (detector->tunable()) detector->tune(tuning.gate_db, tuning.sensitivity);
+    const bool hit = detector->feed(pcm, count);
+#ifdef ESP_PLATFORM
+    if (!hit) wake_leds::speech(detector->speech_active(), esp_timer_get_time() / 1000);
+    wake_activation::observe(detector->levels(), detector->scores(), hit);
+#endif
+    if (!hit) return false;
     phrase = detector->phrase();
     return true;
 }

@@ -13,6 +13,12 @@ static const std::string_view _tag = "HAL-IOE";
 
 static std::unique_ptr<m5::PY32IOExpander_Class> _io_expander;
 
+// Neon fades continue under the overlay. Keep their latest per-pixel colors
+// so clearing the indicator also restores asymmetric or changing patterns.
+using Rgb = std::array<uint8_t, 3>;
+static std::array<Rgb, 12> _base_colors{};
+static Rgb _overlay{};
+
 void Hal::io_expander_init()
 {
     mclog::tagInfo(_tag, "init");
@@ -48,7 +54,7 @@ void Hal::io_expander_init()
         _io_expander->setDirection(13, true);   // Output
         _io_expander->setPullMode(13, true);    // Pull-up
         _io_expander->setDriveMode(13, false);  // Push-pull
-        _io_expander->setLedCount(12);
+        _io_expander->setLedCount(_base_colors.size());
         vTaskDelay(pdMS_TO_TICKS(200));
         GetHAL().showRgbColor(0, 0, 0);
         vTaskDelay(pdMS_TO_TICKS(50));
@@ -68,24 +74,32 @@ void Hal::setServoPowerEnabled(bool enabled)
 
 void Hal::setRgbColor(uint8_t index, uint8_t r, uint8_t g, uint8_t b)
 {
-    if (!_io_expander) {
-        return;
-    }
-    _io_expander->setLedColor(index, r, g, b);
+    if (!_io_expander || index >= _base_colors.size()) return;
+    _base_colors[index] = {r, g, b};
+    if (_overlay == Rgb{}) _io_expander->setLedColor(index, r, g, b);
 }
 
 void Hal::refreshRgb()
 {
-    if (!_io_expander) {
-        return;
-    }
-    _io_expander->refreshLeds();
+    if (_io_expander && _overlay == Rgb{}) _io_expander->refreshLeds();
 }
 
 void Hal::showRgbColor(uint8_t r, uint8_t g, uint8_t b)
 {
-    for (int i = 0; i < 12; i++) {
+    for (uint8_t i = 0; i < _base_colors.size(); ++i) {
         setRgbColor(i, r, g, b);
     }
     refreshRgb();
+}
+
+void Hal::setRgbOverlay(uint8_t r, uint8_t g, uint8_t b)
+{
+    const Rgb next{r, g, b};
+    if (!_io_expander || next == _overlay) return;
+    _overlay = next;
+    for (uint8_t i = 0; i < _base_colors.size(); ++i) {
+        const auto& color = next == Rgb{} ? _base_colors[i] : next;
+        _io_expander->setLedColor(i, color[0], color[1], color[2]);
+    }
+    _io_expander->refreshLeds();
 }

@@ -11,10 +11,13 @@
 #include "hal_sd_backup.h"
 #include "board/hal_bridge.h"
 #include "local_wake.h"
+#include "wake_leds.h"
+#include "wake_activation.h"
 #include "prompt_store.h"
 #include <openai_config.h>
 #include <settings.h>
 #include <esp_heap_caps.h>
+#include <esp_log.h>
 #include <esp_timer.h>
 #include <nvs.h>
 #include <ssid_manager.h>
@@ -224,6 +227,7 @@ static void restore_from_sd_card()
     }
 
     if (result.hasBackup) {
+        wake_activation::restore_settings(result.backup.activation);
         auto& ssid_mgr = SsidManager::GetInstance();
         // Only repopulate an empty list (post full-flash) so networks removed on
         // the device are not resurrected from a stale backup.
@@ -322,6 +326,7 @@ std::string mask_api_key(std::string_view key)
 
 void apply_boot_defaults()
 {
+    wake_activation::initialize();
     {
         std::lock_guard<std::mutex> lock(_config_mutex);
         Settings ro_settings(_nvs_ns.data(), false);
@@ -382,17 +387,31 @@ bool is_thinking_led_active()
     return _thinking_led_active.load();
 }
 
-void update_thinking_heartbeat_leds()
+void update_status_leds()
 {
-    if (!_thinking_led_active.load() || _custom_led_active.load()) {
-        return;
+    const bool thinking = _thinking_led_active.load();
+    const bool custom = _custom_led_active.load();
+    const auto now = GetHAL().millis();
+    static auto previous = wake_leds::Stage::Off;
+    const auto stage = wake_leds::stage(now, hal_bridge::is_xiaozhi_idle(), thinking || custom);
+    if (stage != previous) {
+        previous = stage;
+        switch (stage) {
+            case wake_leds::Stage::Speech:   GetHAL().setRgbOverlay(160, 128, 0); break;
+            case wake_leds::Stage::Checking: GetHAL().setRgbOverlay(112, 0, 168); break;
+            case wake_leds::Stage::Off:      GetHAL().setRgbOverlay(0, 0, 0); break;
+        }
+        if (now < 1200000 && stage != wake_leds::Stage::Off) {
+            ESP_LOGI("WakeLED", "%s", stage == wake_leds::Stage::Speech ? "yellow" : "purple");
+        }
     }
+    if (!thinking || custom) return;
 
     // 20 BPM (3000 ms per cycle) smooth cosine breathing wave:
     //   0..1500 ms    : gradual cosine rise from soft blue (8) up to peak blue (160)
     //   1500..3000 ms : gradual cosine fall from peak blue (160) back to soft blue (8)
     constexpr uint32_t kCycleMs = 3000;
-    const uint32_t phase        = GetHAL().millis() % kCycleMs;
+    const uint32_t phase        = now % kCycleMs;
     const float angle           = (static_cast<float>(phase) / static_cast<float>(kCycleMs)) * 6.2831853f;
     const float wave            = 0.5f * (1.0f - std::cos(angle));  // Smooth 0.0 -> 1.0 -> 0.0
     const uint8_t blue          = static_cast<uint8_t>(8.0f + wave * 152.0f);
@@ -590,6 +609,9 @@ static esp_err_t handle_post_test_hardware(httpd_req_t* req)
 
 esp_err_t serve_admin_request(httpd_req_t* req, std::string_view path, cJSON* payload)
 {
+    if (path == "/api/activation" || path.starts_with("/api/activation/")) {
+        return wake_activation::serve(req, path, payload);
+    }
     if (path == "/api/system-prompt" && (req->method == HTTP_GET || req->method == HTTP_POST)) return handle_prompt(req);
     if (req->method == HTTP_GET) {
         if (path == "/") return handle_get_root(req);

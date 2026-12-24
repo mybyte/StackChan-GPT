@@ -7,6 +7,7 @@
 #include "admin_identity_store.h"
 #include "backup_key.h"
 #include "backup_store.h"
+#include "wake_activation.h"
 #include "prompt_store.h"
 #include "board/hal_bridge.h"
 #include "local_wake.h"
@@ -42,6 +43,7 @@ void save_now()
         snapshot.wifi.push_back({item.ssid, item.password});
     }
     snapshot.openai = hal_openai::get_stored_config();
+    snapshot.activation = wake_activation::stored_settings();
     snapshot.identity = std::make_unique<admin::Identity>();
     switch (admin::read_identity(*snapshot.identity)) {
         case admin::IdentityState::Valid: break;

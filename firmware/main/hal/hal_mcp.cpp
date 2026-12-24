@@ -5,6 +5,7 @@
  */
 #include "hal.h"
 #include "hal_openai.h"
+#include "openai_prompt.h"
 #include "robot_dance.h"
 #include <mooncake_log.h>
 #include <mcp_server.h>
@@ -24,6 +25,14 @@ void Hal::xiaozhi_mcp_init()
 
     // https://github.com/78/xiaozhi-esp32/blob/main/docs/mcp-usage.md
     auto& mcp_server = McpServer::GetInstance();
+
+    mcp_server.AddTool("self.robot.get_local_time",
+                       "Read the robot's current local date, time and UTC offset from its clock.",
+                       PropertyList(), [](const PropertyList&) -> ToolResult {
+                           auto stamp = openai_prompt::local_date_time();
+                           if (stamp.empty()) return std::unexpected("The robot's clock is not set yet.");
+                           return stamp;
+                       });
 
     mclog::tagInfo(_tag, "add robot.get_head_angles tool");
     mcp_server.AddTool("self.robot.get_head_angles",

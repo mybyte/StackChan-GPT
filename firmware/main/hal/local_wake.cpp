@@ -4,6 +4,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#ifdef ESP_PLATFORM
+#include <esp_log.h>
+#include <esp_timer.h>
+#endif
 
 namespace local_wake {
 namespace {
@@ -117,12 +121,15 @@ void Detector::reset()
 {
     samples_ = next_ = warmup_ = 0;
     previous_hit_ = false;
+    previous_score_valid_ = false;
+    scores_ = {};
     noise_.reset();
+    level_.reset();
     // The first new frame fills every tap before any convolution runs.
     for (auto& layer : layers_) layer.has_pending = false;
 }
 
-void Detector::spectrum(float* bands)
+bool Detector::spectrum(float* bands)
 {
     // In-place radix-2 FFT. The host trainer uses numpy.fft.rfft on the same
     // unscaled Hamming-windowed PCM16 frames.
@@ -149,18 +156,28 @@ void Detector::spectrum(float* bands)
     for (int i = 0; i <= kFrame / 2; ++i) real_[i] = real_[i] * real_[i] + imag_[i] * imag_[i];
     if (cnn_) noise_.apply(real_);
     constexpr int edges[] = {1, 3, 5, 7, 10, 13, 17, 21, 26, 32, 39, 47, 56, 66, 78, 92, 108, 126};
-    float mean = 0;
+    float powers[kBands];
     for (int i = 0; i < kBands; ++i) {
         const int a = edges[i], b = edges[i + 1], c = edges[i + 2];
         float left = 0, right = 0;
         for (int j = a + 1; j <= b; ++j) left += real_[j] * (j - a);
         for (int j = b + 1; j < c; ++j) right += real_[j] * (c - j);
-        const float power = (left / (b - a) + right / (c - b)) * 2 / (c - a);
-        // Restore 3 dB of headroom above the log floor on the filtered path.
-        bands[i] = std::log(40000.0f + (noise_.active() ? 2.0f * power : power));
+        powers[i] = (left / (b - a) + right / (c - b)) * 2 / (c - a);
+    }
+    if (cnn_) {
+        // Estimate voice-band mean square via Parseval, excluding DC, hum
+        // and the CoreS3 treble noise. 256 * sum(Hamming^2) / 2 ~= 12972.
+        float energy = 0;
+        for (int j = 2; j < 64; ++j) energy += real_[j];
+        if (!level_.process(powers, energy / 12972.0f)) return false;
+    }
+    float mean = 0;
+    for (int i = 0; i < kBands; ++i) {
+        bands[i] = std::log(40000.0f + powers[i]);
         mean += bands[i];
     }
     for (int i = 0; i < kBands; ++i) bands[i] -= 0.8f * mean / kBands;
+    return true;
 }
 
 bool Detector::rbf_step(float& score)
@@ -206,7 +223,7 @@ bool Detector::rbf_step(float& score)
 
 bool Detector::cnn_step(float& score)
 {
-    spectrum(input_);
+    if (!spectrum(input_)) return false;
     for (int i = 0; i < kBands; ++i) input_[i] = (input_[i] - 2.2f) * 0.5f;
 
     // The first frame doubles as 64 frames of left padding. Propagate
@@ -264,8 +281,18 @@ bool Detector::cnn_step(float& score)
     return true;
 }
 
+void Detector::tune(int gate_db, int sensitivity)
+{
+    if (gate_db == gate_db_ && sensitivity == sensitivity_) return;
+    gate_db_ = gate_db;
+    sensitivity_ = sensitivity;
+    level_.set_gate_db(gate_db);
+    reset();
+}
+
 bool Detector::feed(const int16_t* pcm, size_t count)
 {
+    scores_ = {};
     if (!ready_ || !pcm) return false;
     while (count--) {
         real_[samples_] = *pcm++ * window_[samples_];
@@ -273,13 +300,26 @@ bool Detector::feed(const int16_t* pcm, size_t count)
         samples_ = 0;
         float score;
         if (!(cnn_ ? cnn_step(score) : rbf_step(score))) continue;
-        // The network pass confirms candidates, so let the CNN nominate slightly
-        // weaker matches. Compensated microphone noise still raises the cutoff.
-        const float candidate_threshold = cnn_ ? std::max(0.05f, model_.threshold - 0.5f) : model_.threshold;
-        const float threshold = candidate_threshold + (noise_.active() ? 2.0f : 0.0f);
+        // The CNN was calibrated on clean clips. Allow weaker pairs when the
+        // microphone noise filter is active. Transcription checks the phrase.
+        const float threshold = cnn_ ? wake_activation::cutoff(model_.threshold, noise_.active(), sensitivity_)
+                                     : model_.threshold;
         const bool hit = score >= threshold;
+        scores_.consider({previous_score_valid_, noise_.active(), previous_score_, score, previous_cutoff_, threshold});
+        previous_score_valid_ = true;
+        previous_score_ = score;
+        previous_cutoff_ = threshold;
+#ifdef ESP_PLATFORM
+        if (esp_timer_get_time() < 1200LL * 1000000) {
+            ESP_LOGI("WakeMeasure", "score=%d cutoff=%d filtered=%d hit=%d",
+                     static_cast<int>(score * 100), static_cast<int>(threshold * 100),
+                     int(noise_.active()), int(hit && previous_hit_));
+        }
+#endif
         if (hit && previous_hit_) {
+            const auto best = scores_;
             reset();
+            scores_ = best;
             return true;
         }
         previous_hit_ = hit;

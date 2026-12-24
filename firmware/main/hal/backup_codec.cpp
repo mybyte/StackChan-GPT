@@ -84,7 +84,7 @@ bool legacy_secret(const cJSON* obj, const char* name, std::string& out)
 
 bool same_settings(const Backup_t& a, const Backup_t& b)
 {
-    if (a.wifi.size() != b.wifi.size() || a.openai.apiKey != b.openai.apiKey ||
+    if (a.wifi.size() != b.wifi.size() || a.openai.apiKey != b.openai.apiKey || a.activation != b.activation ||
         bool(a.identity) != bool(b.identity)) return false;
     for (size_t i = 0; i < a.wifi.size(); ++i) {
         if (a.wifi[i].ssid != b.wifi[i].ssid || a.wifi[i].password != b.wifi[i].password) return false;
@@ -116,6 +116,8 @@ bool encode(const Backup_t& backup, const Key& key, std::string& json)
 
     auto* ai = cJSON_AddObjectToObject(root.get(), "openai");
     if (!ai || !put(ai, "api_key", key, api_context(backup), backup.openai.apiKey)) return false;
+    if (!backup.activation.empty() &&
+        !put(root.get(), "activation", key, "v2:wake.activation", backup.activation)) return false;
     for (const auto& field : settings) {
         const auto& value = backup.openai.*field.member;
         if (!value.empty() && !cJSON_AddStringToObject(ai, field.name, value.c_str())) return false;
@@ -176,6 +178,10 @@ Format decode(const std::string& json, const Key& key, Backup_t& out)
     if (legacy) {
         if (!legacy_secret(ai, "api_key", parsed.openai.apiKey)) return Format::Invalid;
     } else if (!get(ai, "api_key", key, api_context(parsed), parsed.openai.apiKey)) return Format::Invalid;
+    if (cJSON_GetObjectItemCaseSensitive(root.get(), "activation") &&
+        (legacy || !get(root.get(), "activation", key, "v2:wake.activation", parsed.activation))) {
+        return Format::Invalid;
+    }
     out = std::move(parsed);
     return legacy ? Format::Legacy : Format::Encrypted;
 }

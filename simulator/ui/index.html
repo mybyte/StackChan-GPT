@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>StackChan Simulator</title>
+  <link rel="stylesheet" href="./app.css">
+  <script type="importmap">{"imports":{"three":"../assets/three/three.module.js","three/addons/":"../assets/three/addons/"}}</script>
+  <script type="module" src="./app.js"></script>
+</head>
+<body data-status="loading" data-view="model">
+  <header>
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 42 42" aria-hidden="true">
+        <rect width="42" height="42" rx="12" fill="#ff602e"/>
+        <rect x="7" y="12" width="28" height="21" rx="7" fill="white"/>
+        <path d="M17 8h8" stroke="white" stroke-width="2.8" stroke-linecap="round"/>
+        <path d="M15.5 21v3m11-3v3" stroke="#262626" stroke-width="4" stroke-linecap="round"/>
+      </svg>
+      <h1>StackChan <span>Simulator</span></h1>
+    </div>
+    <div class="top-tools">
+      <button id="firmware" popovertarget="firmware-menu" class="plain" title="Firmware und Speicher">
+        <i data-icon="cpu"></i><span id="firmware-name">Bender · SD</span><i data-icon="chevron-down"></i>
+      </button>
+      <div id="firmware-menu" popover class="popover">
+        <p>Firmware</p>
+        <button id="builtin"><i data-icon="cpu"></i>StackChan-GPT · Bender<i data-icon="check" id="default-check"></i></button>
+        <button id="custom"><i data-icon="folder-open"></i>Firmware öffnen …</button>
+        <hr>
+        <button id="erase" class="danger"><i data-icon="trash-2"></i>Speicher zurücksetzen …</button>
+      </div>
+      <span class="divider"></span>
+      <button class="white" id="settings"><i data-icon="settings"></i>Einstellungen</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="top-line">
+      <div class="status" role="status"><span class="dot"></span><span id="status">Startet</span><time id="time">00:00:00</time></div>
+      <div class="switcher" role="group" aria-label="Ansicht">
+        <button id="model-view" aria-pressed="true"><i data-icon="box"></i>3D-Modell</button>
+        <button id="lcd-view" aria-pressed="false"><i data-icon="monitor"></i>Display</button>
+      </div>
+      <button class="icon-only white" id="expand" title="Vollbild (F11)" aria-label="Vollbild"><i data-icon="maximize"></i></button>
+    </div>
+
+    <section class="viewport" aria-label="StackChan-Vorschau">
+      <div id="model"></div>
+      <div id="screen"><canvas id="lcd" width="320" height="240" aria-label="Touchscreen des StackChan"></canvas></div>
+      <div id="loader"><i data-icon="loader-circle"></i>StackChan startet …</div>
+    </section>
+
+    <aside class="controls left" aria-labelledby="sensor-title">
+      <h2 id="sensor-title">Kopfsensoren</h2>
+      <button class="pad" data-zone="front">Vorne</button>
+      <button class="pad" data-zone="middle">Mitte</button>
+      <button class="pad" data-zone="back">Hinten</button>
+    </aside>
+    <aside class="controls right" aria-labelledby="media-title">
+      <h2 id="media-title">Medien</h2>
+      <button id="mic" aria-pressed="false" class="pad"><i data-icon="mic-off"></i>Mikrofon</button>
+      <button id="audio" aria-pressed="true" class="pad"><i data-icon="volume-2"></i>Ton</button>
+      <button id="camera" aria-pressed="false" class="pad"><i data-icon="video-off"></i>Kamera</button>
+    </aside>
+
+    <div class="bottom-line">
+      <button id="help" class="plain" popovertarget="instructions"><i data-icon="circle-help"></i>Steuerung</button>
+      <div class="popover" id="instructions" popover>
+        <p>Steuerung</p>
+        <dl>
+          <dt>Tippen oder wischen</dt><dd>Linke Maustaste</dd>
+          <dt>Modell drehen</dt><dd>Rechts ziehen</dd>
+          <dt>Vergrößern / verkleinern</dt><dd>Mausrad</dd>
+          <dt>Ansicht zentrieren</dt><dd><kbd>0</kbd></dd>
+          <dt>Pause / Fortsetzen</dt><dd><kbd>Leertaste</kbd></dd>
+          <dt>Einstellungen</dt><dd><kbd>Strg</kbd> + <kbd>,</kbd></dd>
+        </dl>
+      </div>
+      <div class="transport">
+        <button id="power" class="icon-only" title="Ausschalten" aria-label="Ausschalten"><i data-icon="power"></i></button>
+        <button id="pause"><i data-icon="pause"></i><span>Pause</span></button>
+        <div class="divider"></div>
+        <button id="reset"><i data-icon="rotate-ccw"></i>Neustart</button>
+      </div>
+      <div class="zoom" role="group" aria-label="Größe und Ausrichtung">
+        <button id="out" class="icon-only" title="Verkleinern" aria-label="Verkleinern"><i data-icon="minus"></i></button>
+        <button id="fit" class="icon-only" title="Ansicht zentrieren (0)" aria-label="Ansicht zentrieren"><i data-icon="scan"></i></button>
+        <button id="in" class="icon-only" title="Vergrößern" aria-label="Vergrößern"><i data-icon="plus"></i></button>
+      </div>
+    </div>
+    <output id="message" hidden></output>
+  </main>
+
+  <footer>
+    <span><i data-icon="cpu"></i>ESP32-S3</span>
+    <span><i data-icon="memory-stick"></i>8 MB PSRAM</span>
+    <span><i data-icon="hard-drive"></i>16 MB Flash</span>
+    <span id="sd"><svg class="icon" viewBox="0 0 24 24"><path d="M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-8l2-2zM10 5v3m3-3v3m3-3v3"/></svg>microSD · 64 MB<span class="dot"></span></span>
+    <button id="network" popovertarget="network-menu" class="plain" aria-label="Netzwerk">
+      <i data-icon="wifi"></i><span id="network-label">Host-Netzwerk</span><span class="dot"></span>
+    </button>
+    <div id="network-menu" popover class="popover">
+      <h2>Netzwerk</h2>
+      <div id="network-state" role="status"></div>
+      <button id="open-portal" class="white">Konfigurationsportal öffnen</button>
+      <small id="portal-note">Die IP auf dem StackChan-Display gilt im virtuellen WLAN.</small>
+      <label for="network-mode">Verbindung</label>
+      <select id="network-mode">
+        <option value="host">Internet über den Rechner</option>
+        <option value="lan">Internet, lokale APIs und LAN</option>
+        <option value="offline">Offline</option>
+      </select>
+      <small id="network-note"></small>
+      <small>Online und Offline verwenden getrennte Speicherstände.</small>
+      <button id="apply-network" class="primary">Übernehmen und neu starten</button>
+    </div>
+    <span class="footnote">ESP-EMU 1.6.0</span>
+  </footer>
+
+  <dialog id="devices" aria-labelledby="devices-title">
+    <div class="dialog-top">
+      <h2 id="devices-title">Einstellungen</h2>
+      <button class="icon-only plain" id="close" aria-label="Schließen"><i data-icon="x"></i></button>
+    </div>
+    <div class="form">
+      <section>
+        <div class="row"><label for="input"><i data-icon="mic"></i>Audioeingabe</label>
+          <input id="micEnabled" type="checkbox" role="switch" aria-label="Mikrofon durchreichen">
+        </div>
+        <select id="input" aria-label="Eingabegerät"></select>
+        <div class="level"><meter id="level" max="1" value="0" aria-label="Eingangspegel"></meter><small id="mic-text">Mikrofon aus</small></div>
+      </section>
+      <section>
+        <label for="output"><i data-icon="volume-2"></i>Audioausgabe</label>
+        <div class="row"><select id="output" aria-label="Ausgabegerät"></select>
+          <button class="white" id="tone"><i data-icon="play"></i>Testton</button></div>
+      </section>
+      <section>
+        <div class="row"><label for="cam"><i data-icon="video"></i>Webcam durchreichen</label>
+          <input id="cameraEnabled" type="checkbox" role="switch" aria-label="Webcam durchreichen">
+        </div>
+        <select id="cam" aria-label="Webcam"></select>
+        <video id="preview" muted playsinline hidden></video>
+        <small>Aktivierte Geräte werden beim nächsten Start wieder verbunden.</small>
+      </section>
+      <div role="alert" id="device-error" hidden></div>
+    </div>
+    <div class="actions">
+      <button id="cancel" class="white">Abbrechen</button>
+      <button id="apply" class="primary">Speichern</button>
+    </div>
+  </dialog>
+
+  <dialog id="confirm" aria-labelledby="confirm-title">
+    <div class="dialog-top"><h2 id="confirm-title">Speicher zurücksetzen?</h2></div>
+    <p>Alle Daten im virtuellen Flash und auf der microSD des aktuellen Profils dieser Firmware werden gelöscht. Der StackChan startet neu.</p>
+    <form method="dialog" class="actions">
+      <button class="white" value="cancel" autofocus>Abbrechen</button>
+      <button class="primary" value="erase">Zurücksetzen</button>
+    </form>
+  </dialog>
+</body>
+</html>

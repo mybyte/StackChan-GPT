@@ -39,7 +39,7 @@ bool is_custom_led_active();
 
 void set_thinking_led_active(bool active);
 bool is_thinking_led_active();
-void update_thinking_heartbeat_leds();
+void update_status_leds();
 
 void notify_voice_playback_frame();
 bool is_voice_playback_active();
