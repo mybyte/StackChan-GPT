@@ -24,8 +24,11 @@ constexpr std::string_view kTag = "HAL-SDBackup";
 backup_cipher::Key device_key;
 bool key_ready = false;
 std::mutex card_mutex;
-TaskHandle_t save_worker = nullptr;
-std::once_flag start_worker;
+std::mutex worker_mutex;
+bool worker_running = false;
+bool save_pending   = false;
+// The stack must be internal because saving reads NVS. A save used 5.2 KB of it in the emulator.
+constexpr uint32_t kSaveStack = 8192;
 
 void report(CardStatus status)
 {
@@ -58,14 +61,23 @@ void save_now()
     });
 }
 
+// Saves are rare, so the task and its stack exist only until there is nothing left to save.
 void save_task(void*)
 {
     while (true) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        vTaskDelay(pdMS_TO_TICKS(1500));
-        ulTaskNotifyTake(pdTRUE, 0);
+        vTaskDelay(pdMS_TO_TICKS(1500));  // Collect changes made close together.
+        {
+            std::lock_guard<std::mutex> lock(worker_mutex);
+            save_pending = false;
+        }
         save_now();
+        std::lock_guard<std::mutex> lock(worker_mutex);
+        if (!save_pending) {
+            worker_running = false;
+            break;
+        }
     }
+    vTaskDelete(nullptr);
 }
 
 } // namespace
@@ -116,12 +128,14 @@ LoadResult_t load(std::string_view old_prompt)
 void request_save()
 {
     if (!key_ready) return;
-    std::call_once(start_worker, [] {
-        if (xTaskCreate(save_task, "sd_backup", 12288, nullptr, tskIDLE_PRIORITY + 1, &save_worker) != pdPASS) {
-            mclog::tagWarn(kTag, "Could not start SD backup task");
-        }
-    });
-    if (save_worker) xTaskNotifyGive(save_worker);
+    std::lock_guard<std::mutex> lock(worker_mutex);
+    save_pending = true;
+    if (worker_running) return;
+    worker_running =
+        xTaskCreate(save_task, "sd_backup", kSaveStack, nullptr, tskIDLE_PRIORITY + 1, nullptr) == pdPASS;
+    if (!worker_running) {
+        mclog::tagWarn(kTag, "Could not start SD backup task. The next change will try again");
+    }
 }
 
 } // namespace hal_sd_backup

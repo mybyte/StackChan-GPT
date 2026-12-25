@@ -364,6 +364,12 @@ void IdleCameraTrackerTask(void*)
 
 void start_idle_camera_tracker()
 {
+    // The task only does anything at the "High" movement level, and Setup cannot change the level
+    // once the assistant has started, so lower levels do not need its stack at all.
+    if (hal_bridge::get_xiaozhi_config().idleRandomMovementLevel < 3) {
+        return;
+    }
+
     bool expected = false;
     if (!g_tracker_started.compare_exchange_strong(expected, true)) {
         return;

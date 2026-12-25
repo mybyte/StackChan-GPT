@@ -11,6 +11,7 @@
 #include "hal_toggles.h"
 #include "app_build_identity.h"
 #include <memory>
+#include <esp_bt.h>
 #include <mooncake_log.h>
 #include <nvs_flash.h>
 
@@ -212,6 +213,13 @@ static void _stackchan_update_task(void* param)
 void Hal::startXiaozhi()
 {
     mclog::tagInfo(_tag, "start xiaozhi");
+
+    // Only the Setup app uses Bluetooth, and it cannot be opened again until a restart, so hand the
+    // memory reserved for Bluetooth to the heap. This fails harmlessly if Setup already started it.
+    const esp_err_t released = esp_bt_mem_release(ESP_BT_MODE_BTDM);
+    if (released != ESP_OK) {
+        mclog::tagInfo(_tag, "keeping Bluetooth memory: {}", esp_err_to_name(released));
+    }
 
     auto& motion = GetStackChan().motion();
     motion.setAutoAngleSyncEnabled(true);

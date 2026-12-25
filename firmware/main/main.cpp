@@ -10,12 +10,28 @@
 #include <apps/apps.h>
 #include <hal/hal.h>
 #include <hal/hal_toggles.h>
+#include <cJSON.h>
+#include <esp_heap_caps.h>
 
 using namespace mooncake;
 using namespace smooth_ui_toolkit;
 
+// cJSON builds large trees out of many small nodes, and allocations that small otherwise come from
+// internal RAM. Nothing needs JSON to be there, so put it in external RAM.
+static void keep_json_in_external_ram()
+{
+    cJSON_Hooks hooks = {};
+    hooks.malloc_fn = [](size_t size) {
+        return heap_caps_malloc_prefer(size, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+    };
+    hooks.free_fn = heap_caps_free;
+    cJSON_InitHooks(&hooks);
+}
+
 extern "C" void app_main(void)
 {
+    keep_json_in_external_ram();
+
     // Setup logger
     mclog::set_level(mclog::level_info);
     mclog::set_time_format(mclog::time_format_unix_milliseconds);

@@ -584,6 +584,8 @@ bool start_web_config_server()
     plain.uri_match_fn = httpd_uri_match_wildcard;
     // The two HTTPD tasks must have distinct control ports.
     plain.ctrl_port = tls.httpd.ctrl_port - 1;
+    // Redirecting never touches flash, so this stack can live in external RAM.
+    plain.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
     httpd_uri_t secure_route = {.uri = "*", .method = static_cast<httpd_method_t>(HTTP_ANY), .handler = dispatch};
     httpd_uri_t upgrade_route = {.uri = "*", .method = static_cast<httpd_method_t>(HTTP_ANY), .handler = upgrade};
 
