@@ -61,6 +61,9 @@ inline constexpr char kAdminHead[] = R"html(
   #nvsGroups th { font-weight:500; color:#cbd5e1; }
   #nvsGroups th:first-child { text-align:left; }
   #nvsNote { margin:12px 0 0; }
+  #refreshConversation { float:right; margin:0; width:auto; background:none; padding:4px; color:#6ee7b7; }
+  #conversationStatus { clear:both; text-align:left; font-variant-numeric:tabular-nums; }
+  #conversationStatus p { margin:6px 0; }
   .badge { display:inline-block; padding:4px 10px; border-radius:999px; font-size:12px; font-weight:600; background:#064e3b; color:#6ee7b7; margin-bottom:10px; }
   #wakeForm { margin:8px 0 18px; padding:16px; background:#0f172a; border:1px solid var(--border); border-radius:12px; }
   #wakeForm h2 { font-size:16px; color:var(--text); }
@@ -344,6 +347,17 @@ inline constexpr auto kWebPortalHtml = admin_page(kAdminHead, R"html(
       <label for="ttsBaseUrl">Speech base URL (optional)</label>
       <input type="url" id="ttsBaseUrl" placeholder="https://speech.example.com/v1" pattern="https://.+">
       <p class="sub">Leave blank to use the OpenAI base URL. A separate service receives reply text without the OpenAI API key.</p>
+      <div class="row">
+        <div>
+          <label for="compactTokens">Summarize chat at (tokens)</label>
+          <input type="number" id="compactTokens" min="2000" max="100000" step="1" placeholder="30000">
+        </div>
+        <div>
+          <label for="idleMinutes">New chat after (quiet minutes)</label>
+          <input type="number" id="idleMinutes" min="1" max="1440" step="1" placeholder="5">
+        </div>
+      </div>
+      <p class="sub">Tokens count the whole request, including the system prompt and tools. Leave a field blank for its default. Changes apply from your next message.</p>
       <button id="save" type="submit" class="btn-primary">Save OpenAI Configuration</button>
     </fieldset>
     </form>
@@ -351,6 +365,18 @@ inline constexpr auto kWebPortalHtml = admin_page(kAdminHead, R"html(
     <div id="status" role="status"></div>
     <p><a href="/web-search">Latest web search and source links</a></p>
   </div>
+  <section class="card" aria-labelledby="conversationTitle">
+    <button id="refreshConversation" type="button" aria-label="Refresh conversation status">Refresh</button>
+    <h2 id="conversationTitle">Conversation memory</h2>
+    <p class="sub">When a conversation ends after the quiet time, StackChan saves a short recap to the microSD card.
+      New conversations start with the latest recaps, up to about 2,000 tokens.</p>
+    <div id="conversationStatus" role="status">
+      <p id="recapCount">Loading...</p>
+      <p id="turnCount"></p>
+      <p id="contextSize"></p>
+    </div>
+    <button id="downloadRecaps" type="button" class="btn-secondary" disabled>Download recaps</button>
+  </section>
   <section class="card" aria-labelledby="promptTitle">
     <h2 id="promptTitle">Robot persona</h2>
     <p class="sub">StackChan reads system_prompt.txt from the microSD card for each turn.
@@ -406,7 +432,8 @@ inline constexpr auto kWebPortalHtml = admin_page(kAdminHead, R"html(
   </div>
 </div>
 <script>
-const fields = ['wakeWord', 'baseUrl', 'chatModel', 'ttsVoice', 'sttModel', 'ttsModel', 'ttsBaseUrl'];
+const fields = ['wakeWord', 'baseUrl', 'chatModel', 'ttsVoice', 'sttModel', 'ttsModel', 'ttsBaseUrl',
+                'compactTokens', 'idleMinutes'];
 let nvsRequest = 0;
 async function refreshNvs() {
   const current = ++nvsRequest;
@@ -442,6 +469,27 @@ async function refreshNvs() {
   }
 }
 byId('refreshNvs').addEventListener('click', refreshNvs);
+async function refreshConversation() {
+  byId('refreshConversation').disabled = true;
+  byId('downloadRecaps').disabled = true;
+  byId('recapCount').textContent = 'Loading...';
+  try {
+    const {turns, contextTokens, compactTokens, recaps} = await request('/api/conversation');
+    byId('recapCount').textContent =
+      recaps === null ? 'Recaps saved: unavailable. Insert a microSD card.' : `Recaps saved: ${recaps}`;
+    byId('turnCount').textContent = `Turns in this conversation: ${turns}`;
+    byId('contextSize').textContent = `Context at the last reply: ${contextTokens.toLocaleString('en-US')} of ` +
+      `${compactTokens.toLocaleString('en-US')} tokens`;
+    byId('downloadRecaps').disabled = !recaps;
+  } catch (error) {
+    byId('recapCount').textContent = 'Could not load the conversation status. ' + error.message;
+    byId('turnCount').textContent = byId('contextSize').textContent = '';
+  } finally {
+    byId('refreshConversation').disabled = false;
+  }
+}
+byId('refreshConversation').addEventListener('click', refreshConversation);
+byId('downloadRecaps').addEventListener('click', () => location.assign('/api/conversation/recaps'));
 const firmwareControls = byId('firmwareControls');
 const firmwareStatus = byId('firmwareStatus');
 let firmwareMaxBytes = 0;
@@ -837,6 +885,7 @@ window.addEventListener('pagehide', () => {
 loadCfg().catch(error => { byId('keyBadge').textContent = error.message; }).finally(refreshNvs);
 loadPrompt();
 loadFirmwareInfo();
+refreshConversation();
 </script>
 </body>
 </html>

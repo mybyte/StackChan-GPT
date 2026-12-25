@@ -17,7 +17,8 @@ constexpr Field settings[] = {
     {"base_url", &OpenaiConfig_t::baseUrl}, {"chat_model", &OpenaiConfig_t::chatModel},
     {"stt_model", &OpenaiConfig_t::sttModel}, {"tts_model", &OpenaiConfig_t::ttsModel},
     {"tts_voice", &OpenaiConfig_t::ttsVoice}, {"sys_prompt", &OpenaiConfig_t::legacySystemPrompt},
-    {"wake_word", &OpenaiConfig_t::wakeWord},
+    {"wake_word", &OpenaiConfig_t::wakeWord}, {"compact_tokens", &OpenaiConfig_t::compactTokens},
+    {"idle_minutes", &OpenaiConfig_t::idleMinutes},
 };
 
 using Json = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;

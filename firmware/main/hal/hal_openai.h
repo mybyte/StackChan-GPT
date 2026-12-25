@@ -18,6 +18,8 @@ struct OpenaiConfig_t {
     std::string legacySystemPrompt;  // Import only, from older SD backups.
     std::string wakeWord;
     std::string ttsBaseUrl;  // Optional speech-only provider, never receives the chat credential.
+    std::string compactTokens;  // Summarize the conversation at this many tokens. Blank means default.
+    std::string idleMinutes;    // Quiet minutes before a new conversation. Blank means default.
 };
 
 namespace hal_openai {
@@ -53,5 +55,7 @@ std::string web_certificate_fingerprint();
 uint32_t web_setup_code();
 void show_web_setup_code(bool visible);
 void set_last_web_search(const std::string& result);
+// The current conversation, for the portal. context_tokens is its size at the last reply.
+void set_conversation_stats(int turns, int context_tokens);
 
 }  // namespace hal_openai

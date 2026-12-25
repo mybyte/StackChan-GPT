@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hal_openai.h"
+#include "openai_conversation.h"
 #include "admin_pages.h"
 #include "admin_server.h"
 #include "tls_endpoint.h"
@@ -14,6 +15,7 @@
 #include "wake_leds.h"
 #include "wake_activation.h"
 #include "prompt_store.h"
+#include "recap_store.h"
 #include <openai_config.h>
 #include <settings.h>
 #include <esp_heap_caps.h>
@@ -38,6 +40,8 @@ static std::string _last_web_search = R"({"ok":false,"error":"No web search yet 
 static std::atomic<bool> _custom_led_active{false};
 static std::atomic<bool> _thinking_led_active{false};
 static std::atomic<uint32_t> _last_voice_playback_ms{0};
+static std::atomic<int> _conversation_turns{0};
+static std::atomic<int> _context_tokens{0};
 
 namespace hal_openai {
 
@@ -99,6 +103,8 @@ OpenaiConfig_t get_config()
     cfg.ttsModel     = settings.GetString("tts_model", OPENAI_TTS_MODEL_DEFAULT);
     cfg.ttsVoice     = settings.GetString("tts_voice", OPENAI_TTS_VOICE_DEFAULT);
     cfg.ttsBaseUrl   = settings.GetString("tts_base_url", "");
+    cfg.compactTokens = settings.GetString("compact_tokens", "");
+    cfg.idleMinutes   = settings.GetString("idle_minutes", "");
     cfg.wakeWord     = settings.GetString("wake_word", "StackChan");
 
     if (cfg.apiKey.empty() && std::string_view(OPENAI_API_KEY_DEFAULT).size() > 0) {
@@ -144,6 +150,8 @@ OpenaiConfig_t get_stored_config()
     cfg.ttsModel     = settings.GetString("tts_model", "");
     cfg.ttsVoice     = settings.GetString("tts_voice", "");
     cfg.ttsBaseUrl   = settings.GetString("tts_base_url", "");
+    cfg.compactTokens = settings.GetString("compact_tokens", "");
+    cfg.idleMinutes   = settings.GetString("idle_minutes", "");
     cfg.wakeWord     = settings.GetString("wake_word", "");
     return cfg;
 }
@@ -172,6 +180,8 @@ static bool restore_missing_config(const OpenaiConfig_t& backup)
     restore_once("stt_model", stored.sttModel, backup.sttModel);
     restore_once("tts_model", stored.ttsModel, backup.ttsModel);
     restore_once("tts_voice", stored.ttsVoice, backup.ttsVoice);
+    restore_once("compact_tokens", stored.compactTokens, backup.compactTokens);
+    restore_once("idle_minutes", stored.idleMinutes, backup.idleMinutes);
     if (tls_endpoint::valid_base_url(backup.ttsBaseUrl)) {
         restore_once("tts_base_url", stored.ttsBaseUrl, backup.ttsBaseUrl);
     }
@@ -278,6 +288,8 @@ void set_config(const OpenaiConfig_t& config)
         settings.SetString("tts_voice", config.ttsVoice);
     }
     settings.SetString("tts_base_url", trim_trailing_slash(config.ttsBaseUrl));
+    settings.SetString("compact_tokens", config.compactTokens);  // Blank restores the default.
+    settings.SetString("idle_minutes", config.idleMinutes);
     std::string clean_wake = trim_whitespace(config.wakeWord);
     if (!clean_wake.empty()) {
         settings.SetString("wake_word", clean_wake);
@@ -514,6 +526,57 @@ static esp_err_t handle_prompt(httpd_req_t* req)
     return httpd_resp_sendstr(req, R"({"ok":true,"message":"System prompt saved to microSD."})");
 }
 
+void set_conversation_stats(int turns, int context_tokens)
+{
+    _conversation_turns = turns;
+    _context_tokens     = context_tokens;
+}
+
+// False without a usable card. Only reads under the SD session, which stalls the display.
+static bool read_recaps(std::vector<recap_store::Recap>& recaps)
+{
+    bool read = false;
+    hal_bridge::board_sd_card_session([&](const char* mount) { read = recap_store::load(mount, recaps); });
+    return read;
+}
+
+static esp_err_t handle_get_conversation(httpd_req_t* req)
+{
+    const auto cfg = get_config();
+    std::vector<recap_store::Recap> recaps;
+    const bool card = read_recaps(recaps);
+    cJSON* root     = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "turns", _conversation_turns.load());
+    cJSON_AddNumberToObject(root, "contextTokens", _context_tokens.load());
+    cJSON_AddNumberToObject(root, "compactTokens",
+                            openai_conversation::limits(cfg.compactTokens, cfg.idleMinutes).compact_tokens);
+    if (card) {
+        cJSON_AddNumberToObject(root, "recaps", recaps.size());
+    } else {
+        cJSON_AddNullToObject(root, "recaps");
+    }
+    char* json_str = cJSON_PrintUnformatted(root);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_send(req, json_str ? json_str : "{}", HTTPD_RESP_USE_STRLEN);
+    if (json_str) cJSON_free(json_str);
+    cJSON_Delete(root);
+    return err;
+}
+
+static esp_err_t handle_get_recaps(httpd_req_t* req)
+{
+    std::vector<recap_store::Recap> recaps;
+    if (!read_recaps(recaps)) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, R"({"ok":false,"message":"Cannot read the recaps. Check the microSD card."})");
+    }
+    const auto text = recap_store::export_text(recaps);
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"stackchan-recaps.txt\"");
+    return httpd_resp_send(req, text.data(), text.size());
+}
+
 static esp_err_t handle_get_config(httpd_req_t* req)
 {
     auto cfg    = get_config();
@@ -528,6 +591,10 @@ static esp_err_t handle_get_config(httpd_req_t* req)
     cJSON_AddStringToObject(root, "ttsModel", cfg.ttsModel.c_str());
     cJSON_AddStringToObject(root, "ttsVoice", cfg.ttsVoice.c_str());
     cJSON_AddStringToObject(root, "ttsBaseUrl", cfg.ttsBaseUrl.c_str());
+    // Show the values in effect, defaults included.
+    const auto limits = openai_conversation::limits(cfg.compactTokens, cfg.idleMinutes);
+    cJSON_AddStringToObject(root, "compactTokens", std::to_string(limits.compact_tokens).c_str());
+    cJSON_AddStringToObject(root, "idleMinutes", std::to_string(limits.idle_minutes).c_str());
 
     char* json_str = cJSON_PrintUnformatted(root);
     httpd_resp_set_type(req, "application/json");
@@ -551,6 +618,19 @@ static esp_err_t handle_post_config(httpd_req_t* req, cJSON* root)
         httpd_resp_set_status(req, "400 Bad Request");
         httpd_resp_set_type(req, "application/json");
         return httpd_resp_sendstr(req, R"({"ok":false,"message":"Enter a valid HTTPS base URL."})");
+    }
+
+    auto* compact_tokens = cJSON_GetObjectItem(root, "compactTokens");
+    auto* idle_minutes   = cJSON_GetObjectItem(root, "idleMinutes");
+    const auto invalid = [](const cJSON* item, int minimum, int maximum) {
+        return item && (!cJSON_IsString(item) ||
+                        !openai_conversation::valid_setting(item->valuestring, minimum, maximum));
+    };
+    if (invalid(compact_tokens, openai_conversation::kMinCompactTokens, openai_conversation::kMaxCompactTokens) ||
+        invalid(idle_minutes, openai_conversation::kMinIdleMinutes, openai_conversation::kMaxIdleMinutes)) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, R"({"ok":false,"message":"Enter 2000 to 100000 tokens and 1 to 1440 minutes, or leave them blank."})");
     }
 
     // Accept short prompts from older clients, but never send them to NVS.
@@ -584,6 +664,8 @@ static esp_err_t handle_post_config(httpd_req_t* req, cJSON* root)
         cfg.ttsModel = item->valuestring;
     }
     if (speech_url) cfg.ttsBaseUrl = speech_url->valuestring;
+    if (compact_tokens) cfg.compactTokens = compact_tokens->valuestring;
+    if (idle_minutes) cfg.idleMinutes = idle_minutes->valuestring;
     if (auto* item = cJSON_GetObjectItem(root, "ttsVoice"); cJSON_IsString(item) && item->valuestring[0] != '\0') {
         cfg.ttsVoice = item->valuestring;
     }
@@ -633,6 +715,8 @@ esp_err_t serve_admin_request(httpd_req_t* req, std::string_view path, cJSON* pa
         if (path == "/web-search") return handle_get_web_search_page(req);
         if (path == "/api/web-search") return handle_get_web_search(req);
         if (path == "/api/config") return handle_get_config(req);
+        if (path == "/api/conversation") return handle_get_conversation(req);
+        if (path == "/api/conversation/recaps") return handle_get_recaps(req);
     } else if (req->method == HTTP_POST) {
         if (path == "/api/config") return handle_post_config(req, payload);
         if (path == "/api/test_hardware") return handle_post_test_hardware(req);

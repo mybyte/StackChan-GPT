@@ -7,6 +7,7 @@
 
 #include <protocol.h>
 #include <web_socket.h>
+#include "openai_conversation.h"
 #include "wake_activation.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
@@ -22,6 +23,7 @@
 #include <vector>
 
 struct OpenaiConfig_t;
+struct SummaryJob;
 
 class OpenaiProtocol : public Protocol {
 public:
@@ -47,11 +49,6 @@ protected:
     bool IsTimeout() const override;
 
 private:
-    struct ChatTurn {
-        std::string role;
-        std::string content;
-    };
-
     struct WakeCandidate {
         std::string phrase;
         std::vector<int16_t> pcm;
@@ -92,8 +89,12 @@ private:
     int silence_ms_       = 0;
     int listen_wait_ms_   = 0;
 
-    std::mutex history_mutex_;
-    std::deque<ChatTurn> history_;
+    // Only the worker task touches these. Summaries run on their own tasks, which see only the job.
+    openai_conversation::Conversation conversation_;
+    std::shared_ptr<SummaryJob> compaction_;  // Shortening the current conversation.
+    std::shared_ptr<SummaryJob> recap_;       // Writing up the one that just ended.
+    std::string recap_prompt_;                // Earlier recaps, sent ahead of the conversation.
+    bool recaps_changed_ = false;
 
     // GPT-Live / Realtime WebSocket state
     std::mutex live_mutex_;
@@ -132,6 +133,16 @@ private:
                        const WakeCandidate* wake_candidate = nullptr);
     bool RunChatCompletionWithTools(const OpenaiConfig_t& cfg, const std::string& user_text,
                                     std::string& out_reply, std::string& out_emotion, std::string& out_error);
+    std::shared_ptr<SummaryJob> StartSummary(const OpenaiConfig_t& cfg, cJSON* messages, cJSON* tools, cJSON* ask);
+    void StartCompaction(const OpenaiConfig_t& cfg, cJSON* messages, cJSON* tools);
+    void AppendHistory(cJSON* messages) const;
+    void EndConversationIfIdle();
+    void StartRecap(const OpenaiConfig_t& cfg);
+    void SaveRecap();
+    void LoadRecaps();
+    void CompactHistory(const OpenaiConfig_t& cfg);
+    void ApplyCompaction();
+    void CancelCompaction();
     bool StreamTtsAudio(const OpenaiConfig_t& cfg, const std::string& text, std::string& out_error);
     std::string ExplainCameraPhotoWithOpenai(const std::string& question);
     std::string SearchWebWithOpenai(const std::string& arguments);

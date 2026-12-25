@@ -211,6 +211,28 @@ module.exports = async function activationSmoke({
   assert.equal((await success('/api/config')).ttsBaseUrl, '');
   mark('Separate HTTPS speech service survived restart and cleared without changing chat or transcription');
 
+  assert.equal(config.compactTokens, '30000');
+  assert.equal(config.idleMinutes, '5');
+  assert.equal((await send('/api/config', {compactTokens:'1999'})).code, 400);
+  assert.equal((await send('/api/config', {idleMinutes:'0'})).code, 400);
+  assert.equal((await send('/api/config', {idleMinutes:12})).code, 400);
+  await success('/api/config', {compactTokens:'4000', idleMinutes:'12'});
+  await success('/api/config', {ttsVoice:'nova'}); // Older clients omit the conversation limits.
+  await powerCycle();
+  const limited = await success('/api/config');
+  assert.equal(limited.compactTokens, '4000');
+  assert.equal(limited.idleMinutes, '12');
+  await success('/api/config', {compactTokens:'', idleMinutes:''});
+  const unset = await success('/api/config');
+  assert.equal(unset.compactTokens, '30000');
+  assert.equal(unset.idleMinutes, '5');
+  mark('Conversation limits were validated, survived restart and returned to their defaults');
+
+  const memory = await success('/api/conversation');
+  assert.deepEqual([memory.turns, memory.contextTokens, memory.compactTokens, memory.recaps], [0, 0, 30000, 0]);
+  assert.equal((await send('/api/conversation/recaps')).code, 200);
+  mark('Conversation status and recap download answered on the guest');
+
   const saved = await success(activation);
   assert.equal(saved.saved.sensitivity, 75);
   assert.equal(saved.saved.gateDb, -2);

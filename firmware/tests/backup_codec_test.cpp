@@ -46,7 +46,8 @@ void round_trip(const Key& key)
     source.wifi = {{"Test WLAN", "first-fixture"}, {"Second WLAN", "second-fixture"}, {"Open WLAN", ""}};
     source.activation = R"({"version":1,"credential":"wake-only-fixture","custom":true})";
     source.openai = {"api-fixture", "https://example.test/v1", "chat", "asr", "speech", "voice",
-                     "Line 1\nLine 2", "hello", "https://speech-fixture.test/v1"};
+                     "Line 1\nLine 2", "hello", "https://speech-fixture.test/v1",
+                     "4000", "12"};
     source.identity = std::make_unique<admin::Identity>();
     check(source.identity->generate({192, 0, 2, 1}));
     std::string json, again, before, after;
@@ -56,6 +57,7 @@ void round_trip(const Key& key)
     check(json.find("fixture") == json.npos);
     check(decode(json, key, decoded) == Format::Encrypted);
     check(same_settings(source, decoded));
+    check(decoded.openai.compactTokens == "4000" && decoded.openai.idleMinutes == "12");
     check(decoded.identity && decoded.identity->validate(after) && before == after);
 
     std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(cJSON_Parse(json.c_str()), cJSON_Delete);

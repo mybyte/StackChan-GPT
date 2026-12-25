@@ -153,6 +153,18 @@ target_include_directories(openai_prompt_test PRIVATE ../main/hal "${CJSON_DIR}"
 target_compile_features(openai_prompt_test PRIVATE cxx_std_17)
 add_test(NAME openai_prompt_test COMMAND openai_prompt_test)
 
+add_executable(openai_conversation_test openai_conversation_test.cpp
+    ../main/hal/openai_conversation.cpp "${CJSON_DIR}/cJSON.c")
+target_include_directories(openai_conversation_test PRIVATE ../main/hal "${CJSON_DIR}")
+target_compile_features(openai_conversation_test PRIVATE cxx_std_17)
+add_test(NAME openai_conversation_test COMMAND openai_conversation_test)
+
+add_executable(recap_store_test recap_store_test.cpp
+    ../main/hal/recap_store.cpp "${CJSON_DIR}/cJSON.c")
+target_include_directories(recap_store_test PRIVATE ../main/hal "${CJSON_DIR}")
+target_compile_features(recap_store_test PRIVATE cxx_std_17)
+add_test(NAME recap_store_test COMMAND recap_store_test)
+
 add_executable(openai_speech_test openai_speech_test.cpp
     ../main/hal/openai_speech.cpp "${CJSON_DIR}/cJSON.c")
 target_include_directories(openai_speech_test PRIVATE ../main/hal "${CJSON_DIR}")

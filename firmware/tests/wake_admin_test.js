@@ -29,6 +29,8 @@ async function openForm(enabled = true, firmwareMaxBytes = 0x4f0000) {
   }
   const uploads = [], prompts = [], settings = [], firmware = [];
   const activation = [];
+  const downloads = [];
+  const conversation = {turns:4, contextTokens:3210, compactTokens:30000, recaps:3};
   const baseline = {gateDb:0, sensitivity:50, normalize:false, timeoutMs:4500, cooldownMs:3000,
     verifyTranscription:true};
   let wakeRevision = 1;
@@ -66,6 +68,7 @@ async function openForm(enabled = true, firmwareMaxBytes = 0x4f0000) {
       return Response.json({ok: true, message: 'Saved to microSD.'});
     }
     if (url === '/api/nvs') return Response.json({usedEntries: 1, availableEntries: 2});
+    if (url === '/api/conversation') return Response.json(conversation);
     if (url === '/api/firmware') {
       if (options.method !== 'POST') return Response.json({version: '1.8.11', maxBytes: firmwareMaxBytes});
       firmware.push(options);
@@ -80,6 +83,7 @@ async function openForm(enabled = true, firmwareMaxBytes = 0x4f0000) {
   vm.runInNewContext(script(source) + '\n' + script(portal), {
     fetch, Blob, TextDecoder, TextEncoder, URL, window: {addEventListener() {}},
     document: {getElementById: id => elements[id], createElement: () => ({})},
+    location: {assign: url => downloads.push(url)},
     setTimeout: () => 1, clearTimeout() {},
   });
   await new Promise(resolve => setImmediate(resolve));
@@ -92,7 +96,9 @@ async function openForm(enabled = true, firmwareMaxBytes = 0x4f0000) {
     form.submit({preventDefault() {}});
     await new Promise(resolve => setImmediate(resolve));
   };
-  return {elements, uploads, prompts, settings, firmware, activation, select, submit, save};
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  return {elements, uploads, prompts, settings, firmware, activation, downloads, conversation, settle,
+    select, submit, save};
 }
 
 test('saves and clears a separate HTTPS speech service without changing chat', async () => {
@@ -109,6 +115,38 @@ test('saves and clears a separate HTTPS speech service without changing chat', a
   elements.ttsBaseUrl.value = '';
   await save(elements.cfgForm);
   assert.equal(JSON.parse(settings[1].body).ttsBaseUrl, '');
+});
+
+test('shows the conversation status and downloads saved recaps', async () => {
+  const {elements, downloads, conversation, settle} = await openForm();
+  assert.equal(elements.recapCount.textContent, 'Recaps saved: 3');
+  assert.equal(elements.turnCount.textContent, 'Turns in this conversation: 4');
+  assert.equal(elements.contextSize.textContent, 'Context at the last reply: 3,210 of 30,000 tokens');
+  assert.equal(elements.downloadRecaps.disabled, false);
+  elements.downloadRecaps.click();
+  assert.deepEqual(downloads, ['/api/conversation/recaps']);
+
+  conversation.recaps = null;
+  elements.refreshConversation.click();
+  await settle();
+  assert.match(elements.recapCount.textContent, /Insert a microSD card/);
+  assert.equal(elements.downloadRecaps.disabled, true);
+});
+
+test('saves and clears the conversation limits', async () => {
+  const {elements, settings, save} = await openForm();
+  elements.apiKey.value = '';
+  elements.compactTokens.value = '4000';
+  elements.idleMinutes.value = '12';
+  await save(elements.cfgForm);
+  const config = JSON.parse(settings[0].body);
+  assert.equal(config.compactTokens, '4000');
+  assert.equal(config.idleMinutes, '12');
+  elements.compactTokens.value = '';
+  elements.idleMinutes.value = '';
+  await save(elements.cfgForm);
+  assert.equal(JSON.parse(settings[1].body).compactTokens, '');
+  assert.equal(JSON.parse(settings[1].body).idleMinutes, '');
 });
 
 test('previews tuning and keeps the separate provider and manual test on their own routes', async () => {

@@ -10,6 +10,7 @@
 #include "openai_speech.h"
 #include "tls_endpoint.h"
 #include "openai_web_search.h"
+#include "recap_store.h"
 #include "openai_config.h"
 #include "robot_dance.h"
 #include "wake_leds.h"
@@ -30,6 +31,8 @@
 #include <esp_http_client.h>
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <freertos/idf_additions.h>
+#include <freertos/queue.h>
 #include <freertos/semphr.h>
 #include <mbedtls/base64.h>
 #include <cJSON.h>
@@ -51,11 +54,15 @@ constexpr int kMinSpeechMs           = 180;   // Minimum speech before an uttera
 constexpr int kSilenceTimeoutMs      = 840;   // Active-listen silence hangover
 constexpr int kMaxUtteranceMs        = 12000; // 12s max utterance
 constexpr int kNoSpeechTimeoutMs     = 10000; // 10s active listening window before Standby
-constexpr size_t kMaxHistoryTurns  = 8;                       // 4 user + 4 assistant turns
 constexpr int kHttpTimeoutMs       = 35000;
 constexpr int kHttpReadPollMs      = 500;
 constexpr char kWakeSpeakerQuery[] = "?match_speakers=true";
 constexpr int kMaxToolRounds       = 3;
+constexpr int kSummaryTimeoutMs    = 90000;
+constexpr int kSummaryStack        = 10240;
+constexpr int kSummaryQueue        = 4;      // Jobs waiting for the summary task.
+constexpr int kIdlePollMs          = 15000;  // How often an open conversation is checked for quiet.
+constexpr int kRecapSaveAttempts   = 3;
 
 constexpr int kLiveConnectTimeoutMs  = 10000;
 constexpr int kLiveResponseTimeoutMs = 30000;
@@ -385,7 +392,8 @@ auto read_until_ready(Cancelled cancelled, int timeout_ms, Read read)
 
 bool perform_http_json_post(const std::string& url, const std::string& api_key, const std::string& json_body,
                             std::string& response_body, int& http_status, std::string& out_error,
-                            const std::atomic<bool>& cancelled, int timeout_ms = kHttpTimeoutMs)
+                            const std::atomic<bool>& cancelled, int timeout_ms = kHttpTimeoutMs,
+                            const std::string& cache_key = {})
 {
     if (cancelled.load()) return false;
     auto* client = create_https_post(url, out_error, timeout_ms);
@@ -394,6 +402,8 @@ bool perform_http_json_post(const std::string& url, const std::string& api_key, 
     std::string auth_header = "Bearer " + api_key;
     esp_http_client_set_header(client, "Authorization", auth_header.c_str());
     esp_http_client_set_header(client, "Content-Type", "application/json");
+    // Providers that route on this header send the request where its prefix is already cached.
+    if (!cache_key.empty()) esp_http_client_set_header(client, "x-session-affinity", cache_key.c_str());
 
     esp_err_t err = esp_http_client_open(client, json_body.size());
     if (err != ESP_OK) {
@@ -486,6 +496,81 @@ struct ThinkingLedGuard {
 
 }  // namespace
 
+// A request about the conversation that nobody is waiting for.
+struct SummaryJob {
+    std::string url;
+    std::string api_key;
+    std::string body;
+    std::string cache_key;
+    std::string summary;  // Empty if the request failed.
+    openai_conversation::Conversation::Mark mark{};  // Compaction: what the summary replaces.
+    std::string when;                                // Recap: when the conversation ended.
+    int save_attempts = 0;
+    std::atomic<bool> cancelled{false};
+    std::atomic<bool> done{false};
+};
+
+namespace {
+
+// Self-contained: the protocol may be destroyed while this is still waiting for the server.
+void run_summary(SummaryJob& job)
+{
+    std::string response;
+    std::string error;
+    int status = 0;
+    if (perform_http_json_post(job.url, job.api_key, job.body, response, status, error, job.cancelled,
+                               kSummaryTimeoutMs, job.cache_key)) {
+        cJSON* root    = cJSON_Parse(response.c_str());
+        cJSON* choice  = cJSON_GetArrayItem(cJSON_GetObjectItem(root, "choices"), 0);
+        cJSON* content = cJSON_GetObjectItem(cJSON_GetObjectItem(choice, "message"), "content");
+        if (cJSON_IsString(content)) {
+            job.summary = content->valuestring;
+            std::string emotion;
+            parse_emotion_prefix(job.summary, emotion);
+        }
+        cJSON_Delete(root);
+    }
+    if (job.summary.empty()) ESP_LOGW(TAG, "Conversation summary failed: %s", error.c_str());
+    std::string().swap(job.body);
+    job.done = true;
+}
+
+void summary_task(void* arg)
+{
+    const auto jobs = static_cast<QueueHandle_t>(arg);
+    while (true) {
+        std::shared_ptr<SummaryJob>* queued = nullptr;
+        if (xQueueReceive(jobs, &queued, portMAX_DELAY) != pdTRUE) continue;
+        const std::unique_ptr<std::shared_ptr<SummaryJob>> handle(queued);
+        run_summary(**handle);
+    }
+}
+
+// One long-lived task writes every summary and recap. Its stack is in PSRAM, because internal RAM has
+// no free 10 KB block while the device runs, so nothing this task calls may touch flash or NVS.
+bool queue_summary(const std::shared_ptr<SummaryJob>& job)
+{
+    static std::mutex mutex;
+    static QueueHandle_t jobs = nullptr;
+    const std::lock_guard<std::mutex> lock(mutex);
+    if (!jobs) {
+        QueueHandle_t queue = xQueueCreate(kSummaryQueue, sizeof(std::shared_ptr<SummaryJob>*));
+        if (!queue) return false;
+        if (xTaskCreatePinnedToCoreWithCaps(summary_task, "openai_summary", kSummaryStack, queue, 3, nullptr,
+                                            tskNO_AFFINITY, MALLOC_CAP_SPIRAM) != pdPASS) {
+            vQueueDelete(queue);
+            return false;
+        }
+        jobs = queue;
+    }
+    auto* handle = new std::shared_ptr<SummaryJob>(job);
+    if (xQueueSend(jobs, &handle, 0) == pdTRUE) return true;
+    delete handle;
+    return false;
+}
+
+}  // namespace
+
 OpenaiProtocol::OpenaiProtocol()
 {
     server_sample_rate_    = 24000;
@@ -510,6 +595,8 @@ OpenaiProtocol::~OpenaiProtocol()
         vTaskDelete(worker_task_);
         worker_task_ = nullptr;
     }
+    CancelCompaction();
+    if (recap_) recap_->cancelled = true;
     CloseLiveWebSocket();
     if (wake_candidate_) {
         wake_activation::update(wake_candidate_->id, wake_activation::Outcome::Cancelled);
@@ -1034,9 +1121,13 @@ void OpenaiProtocol::ProcessWakeCandidate()
 void OpenaiProtocol::WorkerLoop()
 {
     while (true) {
-        EventBits_t bits = xEventGroupWaitBits(
-            worker_events_, kEventProcessUtterance | kEventStopWorker | kEventCloseLiveWs | kEventConfirmWakeWord,
-            pdTRUE, pdFALSE, portMAX_DELAY);
+        // Keep checking while a conversation is open or being written up, so it ends on time.
+        const TickType_t wait = conversation_.empty() && !recap_ ? portMAX_DELAY : pdMS_TO_TICKS(kIdlePollMs);
+        constexpr EventBits_t kWorkerEvents =
+            kEventProcessUtterance | kEventStopWorker | kEventCloseLiveWs | kEventConfirmWakeWord;
+        // A timeout returns whatever else is set, so keep only the events handled here.
+        const EventBits_t bits = xEventGroupWaitBits(worker_events_, kWorkerEvents, pdTRUE, pdFALSE, wait) &
+                                 kWorkerEvents;
         if (bits & kEventStopWorker) {
             break;
         }
@@ -1059,12 +1150,14 @@ void OpenaiProtocol::WorkerLoop()
                 ProcessUtterance(std::move(pcm));
             }
         }
-        if ((!channel_opened_.load() || discard_response_.load()) && live_ws_) {
+        if (bits && (!channel_opened_.load() || discard_response_.load()) && live_ws_) {
             CloseLiveWebSocket();
         }
         if (bits & kEventConfirmWakeWord) {
             ProcessWakeCandidate();
         }
+        EndConversationIfIdle();
+        SaveRecap();
     }
 }
 
@@ -1087,6 +1180,11 @@ void OpenaiProtocol::ProcessUtterance(std::vector<int16_t>&& pcm)
         }
         return;
     }
+
+    EndConversationIfIdle();  // In case a message arrives before the idle check.
+    // Read every turn, so a change in the admin portal applies without a restart.
+    const auto settings = hal_openai::get_config();
+    conversation_.SetLimits(openai_conversation::limits(settings.compactTokens, settings.idleMinutes));
 
     std::string transcript;
     std::string error_msg;
@@ -1159,6 +1257,7 @@ void OpenaiProtocol::ProcessUtterance(std::vector<int16_t>&& pcm)
     transcript.erase(0, first);
 
     ESP_LOGI(TAG, "User said: \"%s\"", transcript.c_str());
+    conversation_.Touch(esp_timer_get_time());
     EmitSttText(transcript);
 
     if (abort_requested_.load()) {
@@ -1212,6 +1311,8 @@ void OpenaiProtocol::ProcessUtterance(std::vector<int16_t>&& pcm)
         wait_ms += 50;
     }
 
+    conversation_.Touch(esp_timer_get_time());  // The quiet time starts after the reply.
+
     // Speaking -> Listening re-arms SendStartListening(), giving a fresh 10 s follow-up window
     EmitTtsState("stop");
 }
@@ -1239,6 +1340,9 @@ bool OpenaiProtocol::EnsureLiveWebSocketConnected(std::string& out_error)
         CloseLiveWebSocket();
         return false;
     }
+    // A Live session gets the earlier recaps with its instructions, and keeps them until it ends.
+    if (conversation_.empty()) LoadRecaps();
+    if (!recap_prompt_.empty()) instructions += "\n\n" + recap_prompt_;
     // Compare the stable prompt only. A clock tick must not discard conversation history.
     if (live_ws_ && live_ws_->IsConnected() && live_session_ready_.load() && live_ws_base_ == base &&
         live_instructions_ == instructions) {
@@ -1959,12 +2063,12 @@ bool OpenaiProtocol::StreamUtteranceOverLiveWs(const std::vector<int16_t>& pcm, 
     EmitTtsState("stop");
 
     if (!abort_requested_.load() && (!user_text.empty() || !assistant_text.empty())) {
-        std::lock_guard<std::mutex> lock(history_mutex_);
-        history_.push_back({"user", user_text.empty() ? std::string("(voice)") : user_text});
-        history_.push_back({"assistant", assistant_text.empty() ? std::string("(spoke)") : assistant_text});
-        while (history_.size() > kMaxHistoryTurns) {
-            history_.pop_front();
-        }
+        conversation_.Add(user_text.empty() ? std::string("(voice)") : user_text,
+                          assistant_text.empty() ? std::string("(spoke)") : assistant_text);
+        conversation_.Touch(esp_timer_get_time());
+        // Live reports no usage here, so this is the estimate for the messages alone.
+        hal_openai::set_conversation_stats(conversation_.turns(), static_cast<int>(conversation_.bytes() / 4));
+        CompactHistory(hal_openai::get_config());
     }
     return true;
 }
@@ -2411,16 +2515,15 @@ bool OpenaiProtocol::RunChatCompletionWithTools(const OpenaiConfig_t& cfg, const
     if (!build_system_prompt(cfg, false, instructions, out_error)) return false;
     cJSON* openai_tools = BuildMcpToolsForOpenai(false);
 
+    // One key per robot, because new conversations still share the system prompt and tools.
+    const std::string cache_key = Board::GetInstance().GetUuid();
+    // Prompt caching reuses an unchanged prefix, so the order is: system prompt, history, this
+    // turn. The clock changes on every request, so it goes last and is never stored.
+    ApplyCompaction();
+    LoadRecaps();
     cJSON* messages = cJSON_CreateArray();
-    {
-        std::lock_guard<std::mutex> lock(history_mutex_);
-        for (const auto& turn : history_) {
-            cJSON* m = cJSON_CreateObject();
-            cJSON_AddStringToObject(m, "role", turn.role.c_str());
-            cJSON_AddStringToObject(m, "content", turn.content.c_str());
-            cJSON_AddItemToArray(messages, m);
-        }
-    }
+    cJSON_AddItemToArray(messages, openai_prompt::system_message(instructions));
+    AppendHistory(messages);
 
     cJSON* usr = cJSON_CreateObject();
     cJSON_AddStringToObject(usr, "role", "user");
@@ -2428,22 +2531,17 @@ bool OpenaiProtocol::RunChatCompletionWithTools(const OpenaiConfig_t& cfg, const
     cJSON_AddItemToArray(messages, usr);
 
     std::string final_content;
+    std::string clock;
+    int total_tokens = 0;
 
     // Leave one final request to summarize tool results instead of claiming "Done!" at the limit.
     for (int round = 0; round <= kMaxToolRounds && !abort_requested_.load(); ++round) {
-        // Tool calls may take minutes. Keep the timestamp out of the stored prompt and history.
-        const auto prefix = openai_prompt::time_prefix();
-        instructions.insert(0, prefix);
-        auto* system = openai_prompt::system_message(instructions);
-        if (!cJSON_InsertItemInArray(messages, 0, system)) {
-            cJSON_Delete(system);
-            cJSON_Delete(messages);
-            cJSON_Delete(openai_tools);
-            out_error = "Cannot prepare chat system prompt";
-            return false;
-        }
+        // Tool calls may take minutes, so each round gets a fresh clock.
+        clock = openai_prompt::time_prefix();
+        if (!clock.empty()) cJSON_AddItemToArray(messages, openai_prompt::system_message(clock));
         cJSON* req = cJSON_CreateObject();
         cJSON_AddStringToObject(req, "model", model.c_str());
+        cJSON_AddStringToObject(req, "prompt_cache_key", cache_key.c_str());
         cJSON_AddNumberToObject(req, "max_completion_tokens", is_reasoning_chat_model(model) ? 1024 : 280);
         cJSON_AddItemReferenceToObject(req, "messages", messages);
         if (cJSON_GetArraySize(openai_tools) > 0) {
@@ -2453,13 +2551,12 @@ bool OpenaiProtocol::RunChatCompletionWithTools(const OpenaiConfig_t& cfg, const
 
         std::string req_body = json_to_string(req);
         cJSON_Delete(req);
-        cJSON_DeleteItemFromArray(messages, 0);
-        instructions.erase(0, prefix.size());
+        if (!clock.empty()) cJSON_DeleteItemFromArray(messages, cJSON_GetArraySize(messages) - 1);
 
         std::string resp_body;
         int http_status = 0;
         if (!perform_http_json_post(cfg.baseUrl + "/chat/completions", cfg.apiKey, req_body, resp_body, http_status,
-                                    out_error, abort_requested_)) {
+                                    out_error, abort_requested_, kHttpTimeoutMs, cache_key)) {
             cJSON_Delete(messages);
             cJSON_Delete(openai_tools);
             return false;
@@ -2471,6 +2568,15 @@ bool OpenaiProtocol::RunChatCompletionWithTools(const OpenaiConfig_t& cfg, const
             cJSON_Delete(messages);
             cJSON_Delete(openai_tools);
             return false;
+        }
+
+        cJSON* usage  = cJSON_GetObjectItem(resp, "usage");
+        cJSON* total  = cJSON_GetObjectItem(usage, "total_tokens");
+        cJSON* cached = cJSON_GetObjectItem(cJSON_GetObjectItem(usage, "prompt_tokens_details"), "cached_tokens");
+        if (cJSON_IsNumber(total)) {
+            total_tokens = total->valueint;
+            ESP_LOGI(TAG, "Chat tokens: %d total, %d cached", total_tokens,
+                     cJSON_IsNumber(cached) ? cached->valueint : 0);
         }
 
         cJSON* choices    = cJSON_GetObjectItem(resp, "choices");
@@ -2515,27 +2621,196 @@ bool OpenaiProtocol::RunChatCompletionWithTools(const OpenaiConfig_t& cfg, const
         cJSON_Delete(resp);
     }
 
-    cJSON_Delete(messages);
-    cJSON_Delete(openai_tools);
-
-    if (abort_requested_.load()) return false;
+    if (abort_requested_.load()) {
+        cJSON_Delete(messages);
+        cJSON_Delete(openai_tools);
+        return false;
+    }
     if (final_content.empty()) {
         final_content = "[happy] Done!";
     }
 
+    // Keep the reply as the model wrote it, so later turns still show it using emotion tags.
+    conversation_.Add(user_text, final_content);
+    hal_openai::set_conversation_stats(
+        conversation_.turns(), total_tokens > 0 ? total_tokens : static_cast<int>(conversation_.bytes() / 4));
+    if (conversation_.NeedsCompaction(total_tokens)) {
+        // The request just made, plus its reply and the ask, so the summary reads from the cache.
+        if (!clock.empty()) cJSON_AddItemToArray(messages, openai_prompt::system_message(clock));
+        cJSON* reply = cJSON_CreateObject();
+        cJSON_AddStringToObject(reply, "role", "assistant");
+        cJSON_AddStringToObject(reply, "content", final_content.c_str());
+        cJSON_AddItemToArray(messages, reply);
+        StartCompaction(cfg, messages, openai_tools);
+    }
+    cJSON_Delete(messages);
+    cJSON_Delete(openai_tools);
+
     parse_emotion_prefix(final_content, out_emotion);
     out_reply = final_content.empty() ? "Done!" : final_content;
+    return true;
+}
 
-    {
-        std::lock_guard<std::mutex> lock(history_mutex_);
-        history_.push_back({"user", user_text});
-        history_.push_back({"assistant", out_reply});
-        while (history_.size() > kMaxHistoryTurns) {
-            history_.pop_front();
-        }
+// ---------------------------------------------------------------------------------------------
+// Conversation compaction
+// ---------------------------------------------------------------------------------------------
+
+// Runs beside whatever the device is doing. The worker task picks the result up later.
+std::shared_ptr<SummaryJob> OpenaiProtocol::StartSummary(const OpenaiConfig_t& cfg, cJSON* messages, cJSON* tools,
+                                                         cJSON* ask)
+{
+    const std::string model = http_chat_model(cfg);
+    cJSON_AddItemToArray(messages, ask);
+    cJSON* req = cJSON_CreateObject();
+    const std::string cache_key = Board::GetInstance().GetUuid();
+    cJSON_AddStringToObject(req, "model", model.c_str());
+    cJSON_AddStringToObject(req, "prompt_cache_key", cache_key.c_str());
+    cJSON_AddNumberToObject(req, "max_completion_tokens", is_reasoning_chat_model(model) ? 4096 : 2048);
+    cJSON_AddItemReferenceToObject(req, "messages", messages);
+    if (cJSON_GetArraySize(tools) > 0) {
+        // Dropping the tools would change the cached prefix; only forbid calling them.
+        cJSON_AddItemReferenceToObject(req, "tools", tools);
+        cJSON_AddStringToObject(req, "tool_choice", "none");
     }
 
-    return true;
+    auto job       = std::make_shared<SummaryJob>();
+    job->url       = cfg.baseUrl + "/chat/completions";
+    job->api_key   = cfg.apiKey;
+    job->body      = json_to_string(req);
+    job->cache_key = cache_key;
+    cJSON_Delete(req);
+
+    if (!queue_summary(job)) {
+        ESP_LOGW(TAG, "Could not start summarizing the conversation");
+        return nullptr;
+    }
+    return job;
+}
+
+void OpenaiProtocol::StartCompaction(const OpenaiConfig_t& cfg, cJSON* messages, cJSON* tools)
+{
+    if (compaction_) return;  // One is already on its way.
+    const auto mark = conversation_.mark();
+    compaction_     = StartSummary(cfg, messages, tools, openai_conversation::summary_request());
+    if (!compaction_) return;
+    compaction_->mark = mark;
+    ESP_LOGI(TAG, "Summarizing the conversation in the background");
+}
+
+void OpenaiProtocol::AppendHistory(cJSON* messages) const
+{
+    if (!recap_prompt_.empty()) {
+        cJSON* recaps = cJSON_CreateObject();
+        cJSON_AddStringToObject(recaps, "role", "user");
+        cJSON_AddStringToObject(recaps, "content", recap_prompt_.c_str());
+        cJSON_AddItemToArray(messages, recaps);
+    }
+    conversation_.AppendTo(messages);
+}
+
+// A quiet conversation is written up and forgotten, so the next message starts a new one.
+void OpenaiProtocol::EndConversationIfIdle()
+{
+    if (conversation_.empty()) return;
+    // Read here too, so a change in the admin portal applies to a conversation that is waiting.
+    const auto cfg = hal_openai::get_config();
+    conversation_.SetLimits(openai_conversation::limits(cfg.compactTokens, cfg.idleMinutes));
+    if (!conversation_.Expired(esp_timer_get_time())) return;
+    ESP_LOGI(TAG, "Quiet for %d minutes; ending the conversation", conversation_.limits().idle_minutes);
+    ApplyCompaction();  // A finished summary makes the recap request smaller.
+    CancelCompaction();
+    StartRecap(cfg);
+    conversation_.Clear();
+    CloseLiveWebSocket();
+    hal_openai::set_conversation_stats(0, 0);
+}
+
+void OpenaiProtocol::StartRecap(const OpenaiConfig_t& cfg)
+{
+    SaveRecap();
+    if (recap_) {
+        ESP_LOGW(TAG, "Dropping the previous recap, which is still unfinished");
+        recap_->cancelled = true;
+        recap_.reset();
+    }
+    // Without a card there is nowhere to keep a recap, so do not spend a request on one.
+    if (!hal_openai::has_api_key() || !hal_bridge::board_sd_card_session([](const char*) {})) return;
+    std::string instructions;
+    std::string error;
+    if (!build_system_prompt(cfg, false, instructions, error)) return;
+    cJSON* messages = cJSON_CreateArray();
+    cJSON_AddItemToArray(messages, openai_prompt::system_message(instructions));
+    AppendHistory(messages);
+    cJSON* tools = BuildMcpToolsForOpenai(false);
+    recap_       = StartSummary(cfg, messages, tools, openai_conversation::recap_request());
+    if (recap_) {
+        recap_->when = openai_prompt::local_date_time();
+        ESP_LOGI(TAG, "Writing a recap of the conversation");
+    }
+    cJSON_Delete(messages);
+    cJSON_Delete(tools);
+}
+
+void OpenaiProtocol::SaveRecap()
+{
+    if (!recap_ || !recap_->done.load()) return;
+    if (!recap_->summary.empty()) {
+        bool saved = false;
+        hal_bridge::board_sd_card_session([&](const char* mount) {
+            saved = recap_store::append(mount, {recap_->when, recap_->summary});
+        });
+        if (!saved && ++recap_->save_attempts < kRecapSaveAttempts) return;  // Try again at the next check.
+        if (saved) {
+            ESP_LOGI(TAG, "Saved the recap to the microSD card");
+            recaps_changed_ = true;
+        } else {
+            ESP_LOGW(TAG, "Could not save the recap to the microSD card");
+        }
+    }
+    recap_.reset();
+}
+
+// Read once per conversation, so the cached prefix holds. A recap that arrives late is added then.
+void OpenaiProtocol::LoadRecaps()
+{
+    SaveRecap();
+    if (!conversation_.empty() && !recaps_changed_) return;
+    std::vector<recap_store::Recap> recaps;
+    hal_bridge::board_sd_card_session([&](const char* mount) { recap_store::load(mount, recaps); });
+    recap_prompt_   = recap_store::prompt_text(recaps);
+    recaps_changed_ = false;
+}
+
+// Live turns report no chat usage and leave no request to extend, so build one from the history.
+void OpenaiProtocol::CompactHistory(const OpenaiConfig_t& cfg)
+{
+    ApplyCompaction();
+    if (compaction_ || !conversation_.NeedsCompaction(0)) return;
+    std::string instructions;
+    std::string error;
+    if (!build_system_prompt(cfg, false, instructions, error)) return;
+    cJSON* messages = cJSON_CreateArray();
+    cJSON_AddItemToArray(messages, openai_prompt::system_message(instructions));
+    AppendHistory(messages);
+    cJSON* tools = BuildMcpToolsForOpenai(false);
+    StartCompaction(cfg, messages, tools);
+    cJSON_Delete(messages);
+    cJSON_Delete(tools);
+}
+
+void OpenaiProtocol::ApplyCompaction()
+{
+    if (!compaction_ || !compaction_->done.load()) return;
+    if (conversation_.Compact(compaction_->mark, compaction_->summary)) {
+        ESP_LOGI(TAG, "Conversation replaced by its summary");
+    }
+    compaction_.reset();
+}
+
+void OpenaiProtocol::CancelCompaction()
+{
+    if (compaction_) compaction_->cancelled = true;
+    compaction_.reset();
 }
 
 bool OpenaiProtocol::StreamTtsAudio(const OpenaiConfig_t& cfg, const std::string& text, std::string& out_error)
