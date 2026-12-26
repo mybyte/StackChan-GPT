@@ -159,12 +159,6 @@ target_include_directories(openai_conversation_test PRIVATE ../main/hal "${CJSON
 target_compile_features(openai_conversation_test PRIVATE cxx_std_17)
 add_test(NAME openai_conversation_test COMMAND openai_conversation_test)
 
-add_executable(recap_store_test recap_store_test.cpp
-    ../main/hal/recap_store.cpp "${CJSON_DIR}/cJSON.c")
-target_include_directories(recap_store_test PRIVATE ../main/hal "${CJSON_DIR}")
-target_compile_features(recap_store_test PRIVATE cxx_std_17)
-add_test(NAME recap_store_test COMMAND recap_store_test)
-
 add_executable(openai_speech_test openai_speech_test.cpp
     ../main/hal/openai_speech.cpp "${CJSON_DIR}/cJSON.c")
 target_include_directories(openai_speech_test PRIVATE ../main/hal "${CJSON_DIR}")
@@ -187,6 +181,11 @@ if(MBEDTLS_SOURCE_DIR)
         target_link_libraries(${test_name} PRIVATE backup_test_support)
         add_test(NAME ${test_name} COMMAND ${test_name})
     endforeach()
+
+    add_executable(recap_store_test recap_store_test.cpp ../main/hal/recap_store.cpp)
+    target_include_directories(recap_store_test PRIVATE ../main/hal)
+    target_link_libraries(recap_store_test PRIVATE backup_test_support)
+    add_test(NAME recap_store_test COMMAND recap_store_test)
 endif()
 
 add_executable(robot_dance_beat_test

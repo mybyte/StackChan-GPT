@@ -369,7 +369,7 @@ inline constexpr auto kWebPortalHtml = admin_page(kAdminHead, R"html(
     <button id="refreshConversation" type="button" aria-label="Refresh conversation status">Refresh</button>
     <h2 id="conversationTitle">Conversation memory</h2>
     <p class="sub">When a conversation ends after the quiet time, StackChan saves a short recap to the microSD card.
-      New conversations start with the latest recaps, up to about 2,000 tokens.</p>
+      New conversations start with the latest recaps, up to about 2,000 tokens. Recaps are encrypted on the card.</p>
     <div id="conversationStatus" role="status">
       <p id="recapCount">Loading...</p>
       <p id="turnCount"></p>
@@ -474,8 +474,9 @@ async function refreshConversation() {
   byId('downloadRecaps').disabled = true;
   byId('recapCount').textContent = 'Loading...';
   try {
-    const {turns, contextTokens, compactTokens, recaps} = await request('/api/conversation');
+    const {turns, contextTokens, compactTokens, recaps, recapsEnabled} = await request('/api/conversation');
     byId('recapCount').textContent =
+      recapsEnabled === false ? 'Recaps are off. This robot has no key to encrypt them.' :
       recaps === null ? 'Recaps saved: unavailable. Insert a microSD card.' : `Recaps saved: ${recaps}`;
     byId('turnCount').textContent = `Turns in this conversation: ${turns}`;
     byId('contextSize').textContent = `Context at the last reply: ${contextTokens.toLocaleString('en-US')} of ` +

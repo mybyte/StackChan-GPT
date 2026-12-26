@@ -9,6 +9,7 @@
 #include "backup_store.h"
 #include "wake_activation.h"
 #include "prompt_store.h"
+#include "recap_store.h"
 #include "board/hal_bridge.h"
 #include "local_wake.h"
 #include <ssid_manager.h>
@@ -90,6 +91,11 @@ void init_key()
     }
 }
 
+const backup_cipher::Key* card_key()
+{
+    return key_ready ? &device_key : nullptr;
+}
+
 LoadResult_t load(std::string_view old_prompt)
 {
     LoadResult_t result;
@@ -102,6 +108,9 @@ LoadResult_t load(std::string_view old_prompt)
                 const auto status = read_card(mount, device_key, result.backup);
                 report(status);
                 result.hasBackup = status == CardStatus::Ready || status == CardStatus::PlaintextRemaining;
+                if (!recap_store::protect(mount, device_key)) {
+                    mclog::tagWarn(kTag, "Could not encrypt the recaps on the SD card");
+                }
             }
             const std::string_view legacy = old_prompt.empty() ? std::string_view(result.backup.openai.legacySystemPrompt)
                                                                : old_prompt;

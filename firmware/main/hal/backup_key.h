@@ -12,7 +12,7 @@ namespace backup_key {
 // Initializes PSA and clears out on failure. Never erases the key partition.
 bool load_or_create(backup_cipher::Key& out);
 
-// Call from the serialized backup writer. A failed write still consumes its nonce.
+// Not thread safe, so seal only inside the exclusive SD session. A failed write still consumes its nonce.
 bool next_nonce(std::array<uint8_t, 12>& out);
 
 }  // namespace backup_key

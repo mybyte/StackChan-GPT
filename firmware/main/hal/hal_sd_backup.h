@@ -6,6 +6,7 @@
 #pragma once
 #include "hal_openai.h"
 #include "admin_security.h"
+#include "backup_cipher.h"
 #include <memory>
 #include <string>
 #include <vector>
@@ -14,6 +15,9 @@
 namespace hal_sd_backup {
 
 void init_key();
+
+// The key that protects private files on the card, or nullptr if this robot has none.
+const backup_cipher::Key* card_key();
 
 struct WifiCredential_t {
     std::string ssid;

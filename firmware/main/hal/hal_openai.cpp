@@ -535,8 +535,10 @@ void set_conversation_stats(int turns, int context_tokens)
 // False without a usable card. Only reads under the SD session, which stalls the display.
 static bool read_recaps(std::vector<recap_store::Recap>& recaps)
 {
-    bool read = false;
-    hal_bridge::board_sd_card_session([&](const char* mount) { read = recap_store::load(mount, recaps); });
+    bool read       = false;
+    const auto* key = hal_sd_backup::card_key();
+    hal_bridge::board_sd_card_session(
+        [&](const char* mount) { read = key && recap_store::load(mount, *key, recaps); });
     return read;
 }
 
@@ -550,6 +552,7 @@ static esp_err_t handle_get_conversation(httpd_req_t* req)
     cJSON_AddNumberToObject(root, "contextTokens", _context_tokens.load());
     cJSON_AddNumberToObject(root, "compactTokens",
                             openai_conversation::limits(cfg.compactTokens, cfg.idleMinutes).compact_tokens);
+    cJSON_AddBoolToObject(root, "recapsEnabled", hal_sd_backup::card_key() != nullptr);
     if (card) {
         cJSON_AddNumberToObject(root, "recaps", recaps.size());
     } else {

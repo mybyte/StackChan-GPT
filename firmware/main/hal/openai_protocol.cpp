@@ -10,6 +10,7 @@
 #include "openai_speech.h"
 #include "tls_endpoint.h"
 #include "openai_web_search.h"
+#include "hal_sd_backup.h"
 #include "recap_store.h"
 #include "openai_config.h"
 #include "robot_dance.h"
@@ -2733,8 +2734,11 @@ void OpenaiProtocol::StartRecap(const OpenaiConfig_t& cfg)
         recap_->cancelled = true;
         recap_.reset();
     }
-    // Without a card there is nowhere to keep a recap, so do not spend a request on one.
-    if (!hal_openai::has_api_key() || !hal_bridge::board_sd_card_session([](const char*) {})) return;
+    // Without a card and a key to encrypt it, a recap cannot be kept, so do not spend a request on one.
+    if (!hal_openai::has_api_key() || !hal_sd_backup::card_key() ||
+        !hal_bridge::board_sd_card_session([](const char*) {})) {
+        return;
+    }
     std::string instructions;
     std::string error;
     if (!build_system_prompt(cfg, false, instructions, error)) return;
@@ -2755,9 +2759,10 @@ void OpenaiProtocol::SaveRecap()
 {
     if (!recap_ || !recap_->done.load()) return;
     if (!recap_->summary.empty()) {
-        bool saved = false;
+        bool saved      = false;
+        const auto* key = hal_sd_backup::card_key();
         hal_bridge::board_sd_card_session([&](const char* mount) {
-            saved = recap_store::append(mount, {recap_->when, recap_->summary});
+            saved = key && recap_store::append(mount, *key, {recap_->when, recap_->summary});
         });
         if (!saved && ++recap_->save_attempts < kRecapSaveAttempts) return;  // Try again at the next check.
         if (saved) {
@@ -2776,7 +2781,10 @@ void OpenaiProtocol::LoadRecaps()
     SaveRecap();
     if (!conversation_.empty() && !recaps_changed_) return;
     std::vector<recap_store::Recap> recaps;
-    hal_bridge::board_sd_card_session([&](const char* mount) { recap_store::load(mount, recaps); });
+    const auto* key = hal_sd_backup::card_key();
+    hal_bridge::board_sd_card_session([&](const char* mount) {
+        if (key) recap_store::load(mount, *key, recaps);
+    });
     recap_prompt_   = recap_store::prompt_text(recaps);
     recaps_changed_ = false;
 }

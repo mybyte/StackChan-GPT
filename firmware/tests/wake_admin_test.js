@@ -131,6 +131,12 @@ test('shows the conversation status and downloads saved recaps', async () => {
   await settle();
   assert.match(elements.recapCount.textContent, /Insert a microSD card/);
   assert.equal(elements.downloadRecaps.disabled, true);
+
+  conversation.recapsEnabled = false;
+  elements.refreshConversation.click();
+  await settle();
+  assert.match(elements.recapCount.textContent, /Recaps are off/);
+  assert.equal(elements.downloadRecaps.disabled, true);
 });
 
 test('saves and clears the conversation limits', async () => {

@@ -1,60 +1,113 @@
-# StackChan-GPT (`GPT-Live` OpenAI Integration)
+# StackChan-GPT
 
-<img src="https://github.com/j15marti/StackChan-GPT/blob/main/docs/agent_ai.png?raw=true" width="300" alt="StackChan-GPT">
+<img src="docs/agent_ai.png" width="300" alt="The Agent.ai app on StackChan">
 
-This repository contains the official [m5stack/StackChan](https://github.com/m5stack/StackChan) firmware modified to use the **OpenAI API** directly when the **`GPT-Live`** (`Agent.ai`) app is selected on the device, without signing into or activating against the original Xiaozhi / M5Stack AI server.
+Firmware that makes an [M5Stack StackChan](https://github.com/m5stack/StackChan) (CoreS3) a voice assistant. The robot talks to the OpenAI API, or a compatible service, directly.
 
-## Desktop simulator
+This is a fork of [j15marti/StackChan-GPT](https://github.com/j15marti/StackChan-GPT), which added the direct OpenAI integration to M5Stack's firmware. It starts from that project's v1.8.11 and adds security, a choice of services and a more configurable assistant.
 
-Run the [StackChan Simulator](simulator/README.md) on Windows, Linux or macOS with Node.js 22.12 or newer. In `simulator/`, run `npm ci` followed by `npm start`. It boots the bundled v1.8.11 image locally and supports a mouse-operated 3D model, audio devices and an optional webcam. The simulated board automatically uses the computer’s internet connection over virtual Wi-Fi. The network menu also offers local API and LAN access or offline mode. Use test data only. This image uses plaintext backups.
+> **Build from source.** `StackChan-GPT-v1.8.11.bin` in this repository and the M5Burner image are the original project's release. They contain none of the changes below.
 
-## HTTPS administration (source build)
+## What this fork changes
 
-**The bundled v1.8.11 binary predates the security changes.** Build and flash the [current firmware](firmware/README.md#build--flash-instructions) to use verified HTTPS/WSS, the device-specific certificate, and password-protected administration.
+### Security
 
-Open **SETUP → Agent.ai → OpenAI API** on the device. Scan the HTTPS QR code, compare the certificate fingerprint on the display, and enter the setup code to choose an admin password. See [HTTPS setup and private CAs](firmware/README.md#https-and-admin-access).
+| | Original v1.8.11 | This fork |
+| --- | --- | --- |
+| Settings web page | Plain HTTP without a password | HTTPS with a per-robot certificate and an admin password |
+| Server certificates | Not checked | Always checked. Only HTTPS and WSS are accepted |
+| Bluetooth | Could change the API key and server address | Wi-Fi setup only |
+| microSD card | API key and Wi-Fi passwords in plain text | Secrets and conversation recaps encrypted with a key kept on the robot |
+| Extra network features | Avatar and Dance remote control, ESP-NOW remote, App Center, EzData, Xiaozhi update checks | Removed |
 
-## Quick Flash (`StackChan-GPT-v1.8.11.bin`)
+The portal shows its certificate fingerprint on the robot's screen, asks for a code from that screen on first use, limits failed sign-ins and expires sessions. The build refuses insecure TLS settings. See [HTTPS and admin access](firmware/README.md#https-and-admin-access) and [encrypted backup](firmware/README.md#method-3-encrypted-microsd-backup).
 
-**Legacy image.** This release writes plaintext backups. Remove any card containing an encrypted backup before running older firmware to prevent it from overwriting the backup.
+**What is still exposed**
 
-**Easiest method:** Download/flash the firmware from the [`m5stack burner page`](https://burner.m5stack.com/device/stackchan)
+- Secure boot and flash encryption are off. Someone holding the robot can read its settings, API key and backup key from flash, and with that key decrypt the card.
+- Bluetooth Wi-Fi setup needs no pairing. While it is running, anyone in range can send the robot Wi-Fi credentials.
+- The system prompt on the microSD card is not encrypted, so you can edit it there. Settings that are not secret, such as Wi-Fi names and the server address, are readable too.
 
-**From terminal:**
-A pre-built merged firmware image for the 16 MB ESP32-S3 board ([`StackChan-GPT-v1.8.11.bin`](StackChan-GPT-v1.8.11.bin)) is included in the repository root:
+### Your choice of services
 
-```bash
-esptool.py --chip esp32s3 -p /dev/cu.usbmodem* -b 460800 write_flash 0x0 StackChan-GPT-v1.8.11.bin
+- **Main endpoint.** Set the HTTPS base URL, API key and models used for chat, transcription and speech.
+- **Separate speech server (optional).** Use your own text-to-speech service. It receives the reply text and never your API key, so it must accept requests without one.
+- **Separate wake-check server (optional).** Its own URL, model and key for confirming the wake phrase.
+- **Private certificate authority.** Add your own root certificate to [reach services on your network](firmware/README.md#private-cas-for-custom-openai-endpoints).
+
+A replacement server has to support the calls you use. The speech server must return [raw 24 kHz PCM](firmware/README.md#streaming-speech), and web search needs the Responses API.
+
+### Personality and memory
+
+- **Editable system prompt.** Edit it in the portal or in `system_prompt.txt` on the microSD card. Changes apply on the next turn, without reflashing.
+- **Date and time.** The model is told the robot's local time.
+- **Longer conversations.** The original kept the last eight messages. This fork keeps the whole conversation and summarizes it in the background once it gets large.
+- **Fresh starts with recaps.** After a quiet spell a new conversation begins, carrying short recaps of earlier ones. They are saved on the card, encrypted.
+- Both limits are set in the portal. See [conversation memory](firmware/README.md#conversation-memory).
+
+### Wake word and controls
+
+- **Your own wake phrase.** Train it with [Wake Studio](firmware/wakeword/README.md). Detection runs on the robot, with "Hi StackChan" as the fallback.
+- **Fewer false wakes.** By default the transcription service confirms the phrase before the robot starts listening.
+- **Tuning in the portal.** Sensitivity, noise gate, audio filters and test tools.
+- **Head tap.** Interrupt a spoken reply, or cancel listening and thinking.
+
+### Face and voice
+
+- [Custom avatars](firmware/avatars/README.md) from your own PNG artwork, loaded from the microSD card.
+- The whole reply goes to the speech service at once, for natural intonation, and playback starts while it downloads.
+
+### Upkeep
+
+- **Updates over Wi-Fi.** Upload a new firmware image in the portal.
+- **A `stackchan` command** to build, inspect and deploy, and to test wake models.
+- **A desktop [simulator](simulator/README.md)** and tests that run on your computer.
+- **Lower internal memory use**, which limits what the firmware can run at once.
+
+Servo gestures, LEDs, camera vision, web search, reminders, [music dance](docs/DANCE_v1.8.9.md), rest movement and GPT-Live come from the original.
+
+## Getting started
+
+You need a StackChan, an API key, 2.4 GHz Wi-Fi and ESP-IDF v6.1. A microSD card is needed for backups, the system prompt, recaps, custom wake words and avatars.
+
+### First install (USB)
+
+This fork uses a different partition table, so the first install must be a full flash rather than an app-only update. If you want to be able to recover the backup and recaps after erasing the chip, [create your backup key](firmware/README.md#choose-how-to-provision-the-backup-key) first.
+
+```sh
+cd firmware
+python3 ./fetch_repos.py
+idf.py build
+idf.py -p PORT flash monitor
 ```
 
-Flashing this merged image at `0x0` overwrites the NVS settings area. The binary contains no API key or Wi-Fi credentials. See [v1.8.9 dance notes](docs/DANCE_v1.8.9.md), [v1.8.7 web search notes](docs/WEB_SEARCH_v1.8.7.md), and [idle camera notes](docs/IDLE_CAMERA_TRACKING_v1.8.7.md).
+On the robot, connect Wi-Fi under **SETUP → Wi-Fi**, then open **SETUP → Agent.ai → OpenAI API**. Scan the QR code, check that the certificate fingerprint matches the screen, choose a password and enter your API key.
 
-<img src="https://github.com/j15marti/StackChan-GPT/blob/main/docs/settings_page.png?raw=true" width="300" alt="Settings_Page">
-<img src="https://github.com/j15marti/StackChan-GPT/blob/main/docs/settings2.png?raw=true" width="300" alt="Settings_Page">
-## Settings persistence (NVS + microSD)
+### Updates
 
-The current source build keeps settings in the ESP32's NVS and saves a version 2 backup to `/sdcard/stackchan_config.json`. AES-256-GCM protects Wi-Fi passwords, the OpenAI API key and the HTTPS certificate and private key. Network names, the API base URL, prompts and other settings remain readable. Use the HTTPS portal to change the base URL.
+Upload `build/stack-chan.bin` under **Firmware update** in the portal, or use the `stackchan` command from the repository root. It can build in Docker (`espressif/idf:v6.1`):
 
-**First installation requires the new partition table.** An app-only update cannot add the separate `backup_key` partition. Build from source and choose how to store the key before first boot.
+```sh
+./stackchan build-app --target mybot --docker
+./stackchan device setup-usb
+./stackchan device deploy --manifest firmware/build/stackchan/mybot/BUILD/manifest.json --via usb --port PORT --execute
+```
 
-- **For ordinary updates**, use `idf.py flash`. On first boot the device generates a key in the blank partition. OTA and ordinary updates preserve it.
-- **For recovery after a full chip erase**, [provision and securely archive a key](firmware/README.md#method-3-encrypted-microsd-backup) before creating the backup. A full erase destroys the device's copy. The card alone cannot recover it.
+On Windows use `.\stackchan.cmd`. USB writes also need `esptool` on your PATH. Without `--execute`, `deploy` only checks the build.
 
-Encryption protects the removable card only. Anyone able to read internal flash can still read the settings and key.
+### Simulator
 
-The firmware imports older plaintext backups on boot. Check the card for leftover plaintext files after migration. Deleting a file may leave recoverable data on the card.
+With Node.js 22.12 or newer, run `npm ci` and `npm start` in `simulator/`. The [guide](simulator/README.md) is in German. The bundled firmware image is older than the current source, so open your own build to test changes.
 
-## Highlights (`v1.8.11`)
+## Repository layout
 
-- **Configurable Rest Movement (`SETUP -> Agent.ai -> Movement`)**: Choose how much head movement StackChan performs during rest periods when no chat input or output is active: **None** (no movement), **Little** (brief movement every 5 minutes for $\le$ 10 seconds), **Medium** (brief movement every 3 minutes for $\le$ 20 seconds), or **High** (continuous idle movement).
-
-- **Lower-latency OpenAI voice output**: Non-live models now request OpenAI Speech API audio as raw 24 kHz PCM and stream it directly to the CoreS3 speaker. This removes Ogg demuxing and Opus decoding. GPT-Live continues to use OpenAI's direct speech-to-speech PCM stream.
-
-- **Beat-synced music dance**: Say “dance” / “dance to the music” to call `self.robot.dance`. Mic PCM onset energy estimates BPM (default 120), then the head alternates up/down for 16 beats and right/left for 16, while left/right neon halves flash red → blue → green → purple. Default duration **45 s** (`stop=true` ends early). Listening/thinking LEDs are overridden for the dance. See [docs/DANCE_v1.8.9.md](docs/DANCE_v1.8.9.md).
-
-
-
-See [`firmware/README.md`](firmware/README.md) for complete setup, OpenAI API connection methods, build, and flash instructions.
+| Folder | Contents |
+| --- | --- |
+| `firmware/` | Robot firmware. Setup and features are described in [its README](firmware/README.md) |
+| `tools/` | The `stackchan` command |
+| `simulator/` | Desktop simulator |
+| `docs/` | Design and release notes |
+| `app/`, `server/`, `remote/` | M5Stack's phone app, server and remote, unchanged here |
 
 ## License
 

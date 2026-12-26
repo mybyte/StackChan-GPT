@@ -14,7 +14,7 @@ Modified M5Stack **StackChan** firmware (`ESP32-S3` / `M5Stack CoreS3`) that rep
 2. **Full OpenAI Voice & Response Pipeline**:
    - **Wake word and head tap**. Say the [active wake phrase](#local-wake-word) or tap StackChan's face from standby, then wait for the chime. Wake detection runs locally and confirms candidates through the configured transcription endpoint. Tap while listening or thinking to return to standby. Tap during a spoken reply to interrupt it and start listening again.
    - **Speech-to-Text (`POST /v1/audio/transcriptions`)**: Captures 16 kHz, 16-bit mono PCM from the 4-mic array (`ES7210`) with hardware AFE beamforming, echo cancellation, and VAD, and sends WAV audio to OpenAI (`whisper-1` / `gpt-4o-mini-transcribe`).
-   - **Chat Completions + Tool Calling (`POST /v1/chat/completions`)**: Sends conversation history and all hardware MCP tools to OpenAI (`gpt-4o-mini` / `gpt-4o`). A conversation ends after five quiet minutes; a short recap of it is then saved to the microSD card (`recaps.json`, the newest 20), and new conversations start with the latest recaps, up to about 2,000 tokens. The portal shows the recap count, turns and context size, and downloads the recaps. Past 30,000 tokens, the model summarizes it in the background and the summary replaces the older messages, which keeps the request prefix stable for prompt caching. Both limits can be changed in the HTTPS portal. Chat requests carry one random per-robot ID as `prompt_cache_key` and `x-session-affinity`, so they reach the server that already has the prompt cached.
+   - **Chat Completions + Tool Calling (`POST /v1/chat/completions`)**: Sends conversation history and all hardware MCP tools to OpenAI (`gpt-4o-mini` / `gpt-4o`). See [conversation memory](#conversation-memory) for what is kept and for how long.
    - **Low-Latency OpenAI Voice (`POST /v1/audio/speech`)**: Requests raw 24 kHz PCM from OpenAI TTS (`tts-1` or a configured compatible model) and streams it directly to the `AW88298` speaker, avoiding Ogg demuxing and Opus decoding. `GPT-Live` uses OpenAI's direct speech-to-speech PCM stream.
 3. **Servo Motors, Facial Expressions & RGB LED Integration**:
    - **Automatic State Feedback**:
@@ -29,6 +29,7 @@ Modified M5Stack **StackChan** firmware (`ESP32-S3` / `M5Stack CoreS3`) that rep
      - `self.robot.set_emotion`: Change facial emotion on screen.
      - `self.camera.take_photo`: Captures a JPEG photo from the CoreS3 GC0308 camera and analyzes it with OpenAI Vision (`gpt-4o-mini` / `gpt-4o`).
      - `self.robot.create_reminder` / `get_reminders` / `stop_reminder`, `self.audio_speaker.set_volume`, `self.screen.set_brightness`.
+     - `self.robot.get_local_time`: Read the robot's local date and time. The time is also added to the model's instructions once the clock is set.
 4. **Launcher and network services**
    - The source build includes Agent.ai and SETUP. **SETUP → Apps → App visibility** controls the Agent.ai icon independently of automatic startup. SETUP is always available.
    - Agent.ai keeps the animated face, camera and [voice-controlled music dance](#beat-synced-music-dance-v189). The separate Bluetooth choreography app and ESP-NOW remote have been removed.
@@ -107,6 +108,20 @@ On upgrade, an existing file takes priority. If it is missing, StackChan imports
 
 Use authenticated `GET /api/system-prompt` to read the prompt and `POST /api/system-prompt` with `Content-Type: text/plain; charset=utf-8` and a content length to replace it. The GET response header `X-Prompt-Source` is `sd`, `default`, or `no-card`. Transfer uses 1 KiB blocks and a verified temporary file. The 4,096-byte JSON limit applies to other settings only. The card shares pins with the display, so the portal times out slow transfers after about 15 seconds. For a slow connection, edit the card directly.
 
+### Conversation memory
+
+StackChan keeps the whole conversation. In Live and Realtime mode the server holds it for the length of the session, so token summaries only affect what the robot itself keeps. The quiet-time reset and recaps work in both modes.
+
+- **Summaries.** Once the conversation reaches 30,000 tokens, the model summarizes it in the background and the summary replaces the older messages. Between summaries the start of each request stays the same, so a server that caches prompts can reuse it.
+- **Fresh starts.** After five quiet minutes the next conversation starts from scratch.
+- **Recaps.** When a conversation ends this way, StackChan saves a short recap to `recaps.json` on the microSD card and keeps the newest 20. New conversations include the latest ones, up to about 2,000 tokens. A recap is lost if the robot is switched off before the quiet time has passed, or if the request for it fails.
+
+Set the token limit and the quiet time under **Summarize chat at (tokens)** and **New chat after (quiet minutes)** in the portal. The portal also shows the number of recaps, the current turns and context size, and downloads the recaps as text.
+
+Each recap is encrypted on the card with AES-256-GCM, using the [backup key](#choose-how-to-provision-the-backup-key) that stays in the robot. Removing the card does not reveal them. A robot without that key saves no recaps, and recaps encrypted with another key cannot be read and are replaced by new ones. At boot the firmware encrypts recaps that an earlier build saved in plain text, and zeroes the plain files before deleting them. Copies that the earlier build had already deleted may still be recoverable from the card.
+
+Chat requests carry one random per-robot ID as `prompt_cache_key` and `x-session-affinity`, so a server that uses either can route them to where the prompt is cached.
+
 ### Firmware updates over Wi-Fi
 
 Install an OTA-capable build once over USB. If the device already has the current partition layout and a rollback-enabled bootloader, flash the new image to the currently selected app slot. An older installation may require the [first-install partition migration](#method-3-encrypted-microsd-backup).
@@ -154,6 +169,7 @@ The firmware saves `/sdcard/stackchan_config.json` (version 2) when settings cha
 | Wi-Fi password | AES-256-GCM, bound to its SSID |
 | OpenAI API key | AES-256-GCM, bound to the API base URL |
 | HTTPS certificate and private key | AES-256-GCM, both stored in DER format |
+| Wake word settings, including the wake service key | AES-256-GCM |
 | SSIDs, base URL, model names, voice and device name | Readable JSON |
 
 Use the HTTPS portal to change the base URL. Editing an SSID or URL in the file invalidates the associated encrypted field. Keep secrets out of the readable fields.
@@ -171,11 +187,11 @@ idf.py build
 python backup_key.py flash -p PORT
 ```
 
-Generate the key only once. The command refuses to overwrite the Git-ignored file `.private/backup_key.bin`. Archive this file securely and separately from the card. Use a distinct key per device. Devices sharing a key can decrypt each other's backups.
+Generate the key only once. The command refuses to overwrite the Git-ignored file `.private/backup_key.bin`. Archive this file securely and separately from the card. Use a distinct key per device. Devices sharing a key can decrypt each other's backups and recaps.
 
 The helper uses esptool 5 to check for a blank partition or a matching key before flashing. If the check fails, it stops without writing. Use the original key file to recover an existing backup. Standard `idf.py flash` and `idf.py merge-bin` never include the private key file.
 
-**Changing keys can make old backups permanently unreadable.** To intentionally switch from a generated device key to a local key, first check that all settings and the HTTPS identity are present in NVS. Remove the old card, then use `python backup_key.py flash -p PORT --replace-key` without erasing NVS. Reboot with a fresh card to save a new backup. Keep the old card and any archived key until the new backup has been verified.
+**Changing keys can make old backups and recaps permanently unreadable.** To intentionally switch from a generated device key to a local key, first check that all settings and the HTTPS identity are present in NVS. Remove the old card, then use `python backup_key.py flash -p PORT --replace-key` without erasing NVS. Reboot with a fresh card to save a new backup. Keep the old card and any archived key until the new backup has been verified.
 
 #### Updates, recovery and migration
 
@@ -223,7 +239,7 @@ access to the search model. Builders may override `OPENAI_WEB_SEARCH_MODEL_DEFAU
 
 The tool returns explicit errors on HTTP failures, incomplete results, or missing sources.
 It requests live access, requires search execution, and retains the most recent answer and
-source links in RAM. Open `SETUP -> GPT-Live -> OpenAI API`, scan the QR code, then select
+source links in RAM. Open `SETUP -> Agent.ai -> OpenAI API`, scan the QR code, then select
 **Latest web search and source links**. This page is on your local network and is cleared
 on restart. It is not a remotely accessible browsing service.
 
@@ -248,6 +264,7 @@ for the dance; listening and thinking LED patterns are overridden. See
 
 ## Deterministic idle camera tracking (v1.8.7)
 
+This runs only when **Movement during rest** in Setup is **High**. The default is Medium.
 When the assistant has remained idle with audio playback drained for 30 seconds, the firmware
 checks the CoreS3 camera every 10 seconds. Each check compares the luma values of two raw frames
 captured 250 ms apart. A quadrant triggers tracking only when strictly more than 10% of its pixels
