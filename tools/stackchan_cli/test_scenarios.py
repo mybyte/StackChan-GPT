@@ -148,7 +148,7 @@ class ScenarioTests(unittest.TestCase):
         args = argparse.Namespace(target="simulator", sim_image=True, preflight=False,
                                   docker=False, idf=self.pack, wake_model=None, sdkconfig=None)
         with (patch.object(firmware, "FIRMWARE", project),
-              patch.object(firmware, "inventory", side_effect=AssertionError("unrelated worktree queried")),
+              patch.object(firmware, "worktrees", side_effect=AssertionError("unrelated worktree queried")),
               patch.object(firmware, "build_inputs", return_value={}),
               patch.object(firmware, "stage_local_inputs") as stage,
               patch.object(firmware, "run_idf"),

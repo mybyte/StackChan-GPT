@@ -56,11 +56,11 @@ class BuildVerificationTest(VerificationFixture):
         self.record = {
             "schema": 1, "target": "robot", "checkout": str(self.root), "started_ns": 10,
             "images": images, "app_elf_sha256": bytes(range(32)).hex(),
-            "wake_model": str(self.model), "sdkconfig": None, "inventory": [{"available": True}],
+            "wake_model": str(self.model), "sdkconfig": None,
             "source": firmware.state({}, firmware.local_inputs(wake_model=self.model)),
         }
         write_json(self.path, self.record)
-        for name, result in (("worktrees", [self.root]), ("build_inputs", {}), ("inventory", self.record["inventory"])):
+        for name, result in (("worktrees", [self.root]), ("build_inputs", {})):
             mock = patch.object(firmware, name, return_value=result)
             mock.start()
             self.addCleanup(mock.stop)
@@ -104,18 +104,11 @@ class BuildVerificationTest(VerificationFixture):
         self.assertFalse(result["wake_model_verified"])
         self.assertFalse(result["passed"])
 
-    def test_parallel_change_reports_affected_checkout_and_still_blocks_deploy(self):
-        primary = {"checkout": str(self.root), "available": True}
-        parallel = {"checkout": str(self.root / "other"), "available": True}
-        write_json(self.path, {**self.record, "inventory": [primary, parallel]})
-        edited = {**parallel, "changes": [{"path": "main/example.cpp"}]}
-        with patch.object(firmware, "inventory", return_value=[primary, edited]):
-            report = self.verify()
-            self.assertTrue(report["build_inputs_current"])
-            self.assertEqual(report["changed_worktrees"], [parallel["checkout"]])
-            self.assertFalse(report["passed"])
-            with self.assertRaises(CommandError):
-                firmware.validate_manifest(self.path)
+    def test_other_worktrees_do_not_affect_a_build(self):
+        # Manifests from earlier tool versions also recorded every worktree.
+        write_json(self.path, {**self.record, "inventory": [{"checkout": str(self.root / "other")}]})
+        with patch.object(firmware, "worktrees", side_effect=AssertionError("other worktrees queried")):
+            self.assertTrue(firmware.sources_current(firmware.validate_manifest(self.path)[0]))
 
     def test_target_uses_build_time_and_rejects_ambiguous_selection(self):
         # A later directory name is not necessarily a later build.

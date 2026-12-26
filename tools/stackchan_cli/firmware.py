@@ -58,38 +58,17 @@ def affects_app(path):
             category not in HOST_FOLDERS | HOST_FILES and not category.lower().endswith((".md", ".cmd")))
 
 
-def build_tree(repo):
-    fingerprint = hashlib.sha256()
-    for item in git(repo, "ls-tree", "-r", "-z", "HEAD", "--", "firmware").split("\0"):
-        if not item:
-            continue
-        _, path = item.split("\t", 1)
-        if not excluded(path) and affects_app(Path(path)):
-            fingerprint.update(item.encode("utf-8", "surrogateescape") + b"\0")
-    return fingerprint.hexdigest()
-
-
-def inventory(*, app_only=False):
-    checkout_list = [(path, "firmware") for path in worktrees(ROOT)]
-    checkout_list += [(path, ".") for path in worktrees(ROOT / NESTED)]
+def changes():
+    """List uncommitted firmware work in this checkout. Other worktrees play no part in its builds."""
     result = []
-    for path, scope in checkout_list:
-        if not path.is_dir() or not (path / ".git").exists():
-            result.append({"checkout": str(path), "scope": scope, "available": False})
+    for path, scope in ((ROOT, "firmware"), (ROOT / NESTED, ".")):
+        if not (path / ".git").exists():
+            result.append({"checkout": str(path), "available": False})
             continue
-        files = []
-        for flags, rel in status(path, scope):
-            if scope == "firmware" and (rel.is_relative_to(NESTED) or app_only and not affects_app(rel)):
-                continue
-            working_file = path / rel
-            change = {"path": rel.as_posix(), "status": flags,
-                      "content": digest(source_file(working_file, path)) if working_file.exists() else None}
-            if flags[0] not in (" ", "?"):
-                change["index"] = git(path, "ls-files", "-s", "--", rel.as_posix()).split("\t", 1)[0].strip()
-            files.append(change)
-        ref = build_tree(path) if app_only and scope == "firmware" else git(path, "rev-parse", "HEAD").strip()
-        result.append({"checkout": str(path), "scope": scope, "available": True,
-                       "head": ref, "changes": files})
+        files = [{"path": rel.as_posix(), "status": flags} for flags, rel in status(path, scope)
+                 if not (path == ROOT and rel.is_relative_to(NESTED))]
+        result.append({"checkout": str(path), "available": True,
+                       "head": git(path, "rev-parse", "HEAD").strip(), "changes": files})
     return result
 
 
@@ -323,12 +302,7 @@ def build_app(args, *, emulator_image=None):
     if not TARGET_NAME.fullmatch(args.target):
         raise CommandError("Use a short lowercase target name such as bender.")
     if args.preflight:
-        public = [{**item, "changes": [{"path": entry["path"], "status": entry["status"]}
-                                      for entry in item.get("changes", [])]} for item in inventory()]
-        return {"target": args.target, "checkouts": public}
-    # A disposable guest tests this checkout's exact build inputs. Deployment
-    # manifests additionally track parallel work in every other checkout.
-    checkouts = inventory(app_only=True) if emulator_image is None else None
+        return {"target": args.target, "checkouts": changes()}
     if args.docker and args.idf:
         raise CommandError("Choose either --docker or --idf.")
     if args.docker:
@@ -370,9 +344,8 @@ def build_app(args, *, emulator_image=None):
             run_idf([*idf, *idf_args, "build"], project)
         merge_runtime = docker_command(docker, staging, "/handoff/b") if args.docker and args.sim_image else None
         images, identity, merged = collect(build, release, args.sim_image, merge_runtime)
-        if (fingerprint != state(build_inputs(), selected_inputs())
-                or (checkouts is not None and checkouts != inventory(app_only=True))):
-            raise CommandError("Firmware source or worktree state changed during the build. Reconcile and build again.")
+        if fingerprint != state(build_inputs(), selected_inputs()):
+            raise CommandError("Firmware sources changed during the build. Build again.")
         if emulator_image is not None:
             # A test trust root must never enter a deployment directory or receipt.
             with merged.open("rb") as source, emulator_image.open("xb") as target:
@@ -385,7 +358,7 @@ def build_app(args, *, emulator_image=None):
     manifest = destination / "manifest.json"
     write_json(manifest, {
         "schema": 1, "target": args.target, "started_ns": started, "source": fingerprint,
-        "checkout": str(ROOT), "inventory": checkouts,
+        "checkout": str(ROOT),
         "sdkconfig": str(extra["sdkconfig"]) if extra["sdkconfig"] else None,
         "wake_model": str(extra["wake_model"]) if extra["wake_model"] else None,
         "images": images, "app_elf_sha256": identity,
@@ -420,15 +393,12 @@ def validate_manifest(path):
     return manifest, directory
 
 
-def source_comparison(manifest):
+def sources_current(manifest):
     sdkconfig = Path(manifest["sdkconfig"]) if manifest["sdkconfig"] else None
     wake_model = Path(manifest["wake_model"]) if manifest["wake_model"] else None
-    same = manifest["source"] == state(build_inputs(), local_inputs(sdkconfig, wake_model))
-    current = inventory(app_only=True)
-    return same, current
+    return manifest["source"] == state(build_inputs(), local_inputs(sdkconfig, wake_model))
 
 
 def verify_sources(manifest):
-    same, current = source_comparison(manifest)
-    if not same or manifest["inventory"] != current:
-        raise CommandError("Firmware source or worktree state changed. Reconcile and build again before deploying.")
+    if not sources_current(manifest):
+        raise CommandError("Firmware sources changed since this build. Build again before deploying.")

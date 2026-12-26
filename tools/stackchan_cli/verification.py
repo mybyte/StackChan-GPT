@@ -64,27 +64,13 @@ def verify_build(args):
     report = {"target": manifest["target"], "manifest": str(path.resolve()),
               "artifacts_verified": True, "app_elf_sha256": manifest["app_elf_sha256"],
               "app_bytes": manifest["images"]["app"]["bytes"]}
-    before = manifest.get("inventory")
-    if not isinstance(before, list) or not before or any(not isinstance(item, dict) for item in before):
-        raise CommandError("The manifest has no usable worktree inventory.")
     try:
-        same, current = firmware.source_comparison(manifest)
-        report["build_inputs_current"] = same
-        report["sources_current"] = same and current == before
-        if not same:
+        report["sources_current"] = firmware.sources_current(manifest)
+        if not report["sources_current"]:
             failures.append("The compiled sources or local build inputs have changed.")
-        if current != before:
-            # Only emit paths from the live inventory. Do not copy arbitrary
-            # manifest fields or content fingerprints into a diagnostic.
-            report["changed_worktrees"] = [entry["checkout"] for entry in current if entry not in before]
-            remaining = {entry["checkout"] for entry in current}
-            report["removed_worktrees"] = sum(entry.get("checkout") not in remaining for entry in before)
-            failures.append("The worktree inventory has changed. Reconcile before deployment.")
     except (CommandError, OSError, TypeError, KeyError, ValueError):
         report["sources_current"] = False
-        failures.append("Sources, worktrees or build inputs could not be verified.")
-    if any(entry.get("available") is not True for entry in before):
-        failures.append("One or more worktrees were unavailable at build time.")
+        failures.append("Sources or build inputs could not be verified.")
     receipt = report["deployment"] = receipt_status(manifest)
     if receipt["found"] and receipt["newer_build"] and not receipt["same_app"]:
         failures.append("A newer build has been used for this target.")

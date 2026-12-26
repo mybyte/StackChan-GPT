@@ -21,6 +21,6 @@ The emulator keeps the Wi-Fi hardware state through a software restart and panic
 
 Add `--keep DIR` to save the emulator image and its loopback certificate, then repeat a run without rebuilding: `sim smoke --firmware DIR/simulator.bin --activation --activation-tls-fixture DIR --gateway`. The kept image trusts a test certificate, so never flash it.
 
-Scenarios build disposable images without the machine's SDK overlay or deployment manifest. They check this checkout's compiled inputs and ignore unrelated worktree edits. Deployment builds still require the full inventory. Docker with the local ESP-IDF 6.1 image is the default and is required for HTTPS fixtures. Keep test trust roots off physical devices.
+Scenarios build disposable images without the machine's SDK overlay or deployment manifest. Docker with the local ESP-IDF 6.1 image is the default and is required for HTTPS fixtures. Keep test trust roots off physical devices.
 
 For an existing **emulator-only** image trusted by the local fixtures, `sim smoke` also accepts `--activation` to test admin settings and `--activation-tls-fixture DIR` to add loopback HTTPS. Add one of `--timers`, `--gateway` or `--activation-wake-clip WAV` with those two options. Keep simulated service coverage separate from physical behavior.

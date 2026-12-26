@@ -149,7 +149,7 @@ def argparse_cli():
     commands = parser.add_subparsers(dest="command", required=True)
     build = commands.add_parser("build-app", help="Inventory source or build a complete application")
     build.add_argument("--target", required=True, help="Robot name used for build and deployment history")
-    build.add_argument("--preflight", action="store_true", help="List firmware changes across both repositories' worktrees")
+    build.add_argument("--preflight", action="store_true", help="List uncommitted firmware changes in this checkout and its dependency")
     build.add_argument("--idf", type=Path, help="Path to ESP-IDF build entry point in an activated ESP-IDF shell")
     build.add_argument("--docker", action="store_true", help="Build with the local espressif/idf:v6.1 Docker image")
     build.add_argument("--sdkconfig", type=Path, help="Preserve a selected local SDK configuration")
