@@ -95,6 +95,25 @@ Upload `build/stack-chan.bin` under **Firmware update** in the portal, or use th
 
 On Windows use `.\stackchan.cmd`. USB writes also need `esptool` on your PATH. Without `--execute`, `deploy` only checks the build.
 
+### Local checks
+
+Run these commands from the project root. Add `--help` to any command for options. The tools report JSON on standard output and return a nonzero exit code for failed checks.
+
+| Task | Example |
+| --- | --- |
+| [Check the newest local build](.agents/skills/stackchan-build/SKILL.md) and its last deployment receipt | `./stackchan build verify --target mybot --patches` |
+| [Reproduce the dependency checkout](.agents/skills/stackchan-dependencies/SKILL.md) in temporary storage | `./stackchan patches verify` |
+| [Match a fresh USB boot announcement](.agents/skills/stackchan-device/SKILL.md) after an uncertain install | `./stackchan device verify --target mybot --wait 120` |
+| [Trace a wake attempt](.agents/skills/stackchan-diagnose/SKILL.md) without printing raw serial data | `./stackchan device diagnose --profile wake --seconds 60` |
+| [Run the five regression suites](.agents/skills/stackchan-test/SKILL.md) and fail on skipped coverage | `./stackchan test --all --strict --sanitizers` |
+| [Exercise timer recovery](.agents/skills/stackchan-sim-smoke/SKILL.md) with a disposable emulator build | `./stackchan sim scenario timers --sd-pack PACK.sca` |
+| [Compare wake settings](.agents/skills/stackchan-wake-eval/SKILL.md) using held-out clips | `./stackchan wake sweep --model MODEL.bin --corpus DIR --continuous` |
+| [Profile memory and reply latency](.agents/skills/stackchan-profile/SKILL.md) | `./stackchan profile --log current.log --baseline previous.log` |
+| Measure host allocations in the firmware PCM pump | `./stackchan profile --benchmark speech --seconds 900` |
+| Model a pause in speech delivery offline | `./stackchan speech probe --fixture stalled` |
+
+Build verification checks local evidence. USB verification listens for a new build identifier and never flashes or resets the board. A running robot can be silent once its startup announcements end.
+
 ### Simulator
 
 With Node.js 22.12 or newer, run `npm ci` and `npm start` in `simulator/`. The [guide](simulator/README.md) is in German. The bundled firmware image is older than the current source, so open your own build to test changes.

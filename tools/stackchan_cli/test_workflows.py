@@ -2,6 +2,8 @@ import argparse
 from binascii import crc32
 import hashlib
 from pathlib import Path
+import re
+import shlex
 import struct
 import tempfile
 import unittest
@@ -9,7 +11,22 @@ from unittest.mock import MagicMock, patch
 
 import device
 import firmware
-from common import CommandError, excluded
+import main
+from common import CommandError, ROOT, excluded
+
+
+class CommandExamplesTest(unittest.TestCase):
+    def test_published_commands_route_to_cli_handlers_without_running_them(self):
+        parser = main.argparse_cli()
+        paths = [ROOT / "README.md", *sorted((ROOT / ".agents/skills").glob("stackchan-*/SKILL.md"))]
+        for path in paths:
+            if excluded(path) or excluded(path.resolve()):
+                continue
+            examples = re.findall(r"`(?:\./)?stackchan ([^`\n]+)`", path.read_text(encoding="utf-8"))
+            for example in examples:
+                with self.subTest(document=path.name, example=example):
+                    args = parser.parse_args(shlex.split(example))
+                    self.assertTrue(callable(args.handler))
 
 
 class DeviceWorkflowTest(unittest.TestCase):

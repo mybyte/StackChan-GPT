@@ -16,8 +16,10 @@ import tempfile
 import time
 from urllib.parse import urlsplit
 
+import firmware
 from common import CommandError, FIRMWARE, ROOT, executable, input_file, read_json, run, write_json
-from firmware import partitions, validate_manifest, verify_sources, worktrees
+from firmware import partitions, validate_manifest, verify_sources
+from serial_report import SerialReport
 
 
 COOKIE = "__Host-stackchan"
@@ -114,54 +116,145 @@ def selected_slot(layout, ota):
     return slots[(sequence - 1) % len(slots)][1:]
 
 
-def watch_serial(port, seconds, expected=None):
-    serial, _ = serial_tools()
-    events = {
-        "healthy": rb"StackChan boot ready: ([0-9a-f]{64})(?![0-9a-f])",
-        "bootloader": rb"waiting for download|DOWNLOAD_BOOT",
-        "reset": rb"rst:0x[0-9a-f]+",
-        "panic": rb"Guru Meditation|panic'ed|Brownout detector was triggered|assert failed",
-        "sd_mounted": rb"SD card mounted",
-        "wake_model_bundled": rb"LocalWake: Loaded bundled wake model",
-        "wake_model_sd": rb"LocalWake: Loaded personal wake word from microSD",
-        "wake_model_sd_matches": rb"LocalWake: Card model matches bundled wake model",
-        "wake_model_error": rb"LocalWake: (?:Invalid bundled wake model|Could not load wake\.bin|Insufficient memory)",
-        "standby": rb"StateMachine: State: [a-z_]+ -> idle",
-        "https_started": rb"httpd_ssl: (?:Starting server|Server listening|Server started)",
-        "portal_error": rb"Admin: (?:Failed to start HTTPS portal|Could not initialize device identity)",
-        "wake_candidate": rb"wake.{0,30}candidate",
-        "wake_led_yellow": rb"WakeLED: yellow",
-        "wake_led_purple": rb"WakeLED: purple",
-        "wake_rejected": rb"wake.{0,30}(?:rejected|skip)",
-    }
-    counts = dict.fromkeys(events, 0)
-    until = time.monotonic() + seconds
-    healthy = False
-    buffer = b""
+def register_commands(modes):
+    verify_cmd = modes.add_parser("verify", help="Passively match USB boot against a receipt or a build")
+    reference = verify_cmd.add_mutually_exclusive_group(required=True)
+    reference.add_argument("--target", help="Robot name from the last deployment receipt")
+    reference.add_argument("--manifest", type=Path, help="Build manifest with its original application artifacts")
+    verify_cmd.add_argument("--wait", type=int, default=120, choices=range(1, 301), metavar="1..300",
+                            help="Seconds to wait for the boot ID (default 120)")
+    verify_cmd.set_defaults(handler=verify)
+    diagnose_cmd = modes.add_parser("diagnose", help="Summarize known USB events without logging console text")
+    diagnose_cmd.add_argument("--profile", choices=("boot", "wake", "dialogue"), required=True)
+    diagnose_cmd.add_argument("--seconds", type=int, default=60, choices=range(1, 301), metavar="1..300",
+                              help="Capture duration in seconds (default 60)")
+    diagnose_cmd.set_defaults(handler=diagnose)
+    for parser in (verify_cmd, diagnose_cmd):
+        parser.add_argument("--port", help="Serial port, defaults to a single native Espressif USB device")
+
+
+def _select_port(ports, requested, previous):
+    # Never guess among multiple boards, open a motherboard UART by default,
+    # or follow a different board when one disappears during a reboot.
+    candidates = []
+    for port in ports.comports():
+        if requested:
+            if port.device != requested:
+                continue
+        elif port.vid != 0x303A:
+            continue
+        if previous:
+            if previous.serial_number:
+                if port.serial_number != previous.serial_number or port.vid != previous.vid:
+                    continue
+            elif port.device != previous.device or port.vid != previous.vid:
+                continue
+        candidates.append(port)
+    if len(candidates) > 1:
+        raise CommandError("Multiple USB boards are available. Select one with --port.")
+    return candidates[0] if candidates else None
+
+
+def observe_serial(port, seconds, report, *, discover=True):
+    """Deliver complete lines to a fixed-schema report without logging any input."""
+    serial, ports = serial_tools()
+    start = time.monotonic()
+    until = start + seconds
+    previous = None
     while time.monotonic() < until:
+        if discover:
+            current = _select_port(ports, port, previous)
+            if not current:
+                report.state = "disconnected"
+                time.sleep(0.25)
+                continue
+            previous = current
         connection = serial.Serial(port=None, baudrate=115200, timeout=0.25)
-        connection.port, connection.dtr, connection.rts = port, False, False
+        connection.port = previous.device if discover else port
+        connection.dtr = connection.rts = False
         try:
             with connection:
+                report.state = "silent"
+                buffer = b""
                 while time.monotonic() < until:
-                    buffer += connection.read(max(1, min(connection.in_waiting, 4096)))
-                    lines = buffer.split(b"\n")
-                    buffer = lines.pop()[-4096:]
+                    chunk = connection.read(max(1, min(connection.in_waiting, 4096)))
+                    if not chunk:
+                        continue
+                    if report.state == "silent":
+                        report.state = "unconfirmed"
+                    # Keep at most one bounded fragment. Never parse the tail
+                    # of an oversized line as an independent boot message.
+                    lines = (buffer + chunk).split(b"\n")
+                    buffer = lines.pop()[:4097]
+                    elapsed = int((time.monotonic() - start) * 1000)
                     for line in lines:
-                        for label, pattern in events.items():
-                            match = re.search(pattern, line, re.I)
-                            if match:
-                                counts[label] += 1
-                                if label in ("reset", "panic", "bootloader"):
-                                    healthy = False
-                                if label == "healthy" and expected:
-                                    healthy = match[1].decode("ascii").lower() == expected
-                        if healthy:
-                            return {"boot_verified": True, "events": counts}
-        except serial.SerialException:
-            buffer = b""
+                        if len(line) <= 4096:
+                            report.record(line, elapsed)
+                    if report.state == "verified":
+                        return
+        except (serial.SerialException, OSError):
+            report.state = "unavailable"
+            if hasattr(report, "on_disconnect"):
+                report.on_disconnect()
             time.sleep(0.25)
-    return {"boot_verified": False, "events": counts}
+
+
+def watch_serial(port, seconds, expected=None):
+    report = SerialReport("inspect", expected)
+    observe_serial(port, seconds, report, discover=False)
+    # Preserve the aggregate exposed by inspect and deploy before diagnostics.
+    report.counts["wake_rejected"] += sum(n for k, n in report.counts.items() if k.startswith("skip_"))
+    return {"boot_verified": report.state == "verified", "events": report.counts}
+
+
+def _receipt_directory():
+    return firmware.worktrees(ROOT)[0] / "firmware/build/stackchan/deployments"
+
+
+def deployment_receipt(target):
+    if not firmware.TARGET_NAME.fullmatch(target):
+        raise CommandError("Use a short lowercase target name from a previous deployment.")
+    path = _receipt_directory() / f"{target}.json"
+    if not path.exists():
+        return None
+    record = read_json(path)
+    if (not isinstance(record, dict) or record.get("target") != target
+            or type(record.get("started_ns")) is not int or record["started_ns"] <= 0
+            or not isinstance(record.get("app_elf_sha256"), str)
+            or not re.fullmatch(r"[a-f0-9]{64}", record["app_elf_sha256"])):
+        raise CommandError("The deployment receipt does not identify a build for this target.")
+    return record
+
+
+def verify(args):
+    # Source may already have changed. This check is only about what
+    # booted, never about whether a particular image is safe to deploy.
+    if args.target is not None:
+        record = deployment_receipt(args.target)
+        if record is None:
+            raise CommandError("No deployment receipt found for this target. Specify --manifest instead.")
+    else:
+        record, _ = firmware.validate_artifacts(args.manifest)
+    report = SerialReport("boot", record["app_elf_sha256"])
+    observe_serial(args.port, args.wait, report)
+    result = {"target": record["target"], "reference": "receipt" if args.target else "manifest"}
+    if args.target:
+        current = deployment_receipt(args.target)
+        if not current or any(record[k] != current[k] for k in ("app_elf_sha256", "started_ns")):
+            report.state = "receipt_changed"
+        readback = record.get("app_readback_verified")
+        result["receipt_readback_verified"] = readback if isinstance(readback, bool) else None
+    matched = report.state == "verified"
+    return {**result, "state": report.state, "boot_verified": matched, "passed": matched,
+            "events": report.counts}
+
+
+def diagnose(args):
+    report = SerialReport(args.profile)
+    observe_serial(args.port, args.seconds, report)
+    captured = bool(report.timeline)
+    state = "no_events" if report.state == "unconfirmed" else report.state
+    return {**report.diagnostics(), "passed": captured, "state": "captured" if captured else state}
 
 
 def install_usb(args, manifest, directory, begin):
@@ -354,7 +447,7 @@ def deploy(args):
     result = {"target": manifest["target"], "via": args.via, "app_elf_sha256": manifest["app_elf_sha256"]}
     if not args.execute:
         return {**result, "mode": "preflight", "manifest_verified": True}
-    receipts = worktrees(ROOT)[0] / "firmware/build/stackchan/deployments"
+    receipts = _receipt_directory()
     receipts.mkdir(parents=True, exist_ok=True)
     target = manifest["target"]
     receipt = receipts / f"{target}.json"

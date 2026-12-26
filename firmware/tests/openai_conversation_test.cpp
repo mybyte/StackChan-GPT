@@ -59,8 +59,55 @@ int main()
     }
     check(valid_setting("", 1, 2) && valid_setting("2000", 2000, 100000) && !valid_setting("0", 1, 1440), "bounds");
 
+    auto answer = [](const char* json) {
+        auto* choice = cJSON_Parse(json);
+        const auto text = final_answer(choice);
+        cJSON_Delete(choice);
+        return text;
+    };
+    check(answer(R"({"message":{"role":"assistant","content":"[happy] Hi"},"finish_reason":"stop"})") ==
+              "[happy] Hi" && answer(R"({"message":{"content":"Hi"}})") == "Hi", "valid final answer");
+    for (const char* bad : {"null", "{}", R"({"message":{"content":null}})", R"({"message":{"content":" \n"}})",
+                            R"({"message":{"role":"user","content":"Hi"}})",
+                            R"({"message":{"content":"Half"},"finish_reason":"length"})"}) {
+        check(answer(bad).empty(), "an incomplete choice never becomes a confirmation");
+    }
+
     Conversation chat;
     check(render(chat) == "[]" && chat.turns() == 0 && !chat.Expired(kStart + kIdleUs), "an empty chat never expires");
+
+    Conversation reminders;
+    reminders.AddAnnouncement("Your bread is ready.");
+    check(at(reminders, 0) == "assistant:Your bread is ready." && at(reminders, 1).empty(),
+          "a timer can open a dialogue without inventing user speech or retaining the event");
+    reminders.Add("When is my next one?", "In five minutes.");
+    const auto prior = reminders.mark();
+    reminders.AddAnnouncement("Your tea timer just finished.");
+    check(at(reminders, 1) == "user:When is my next one?" && at(reminders, 3) == "assistant:Your tea timer just finished.",
+          "a timer continues the current conversation");
+    const auto reconnect = reminders.LiveContext();
+    check(reconnect.find(render(reminders)) != std::string::npos && !has(reconnect, "\"system\""),
+          "reconnection restores the conversation and delivered timers without system events");
+    check(reminders.Compact(prior, "Bread is ready.") && reminders.turns() == 3 &&
+          at(reminders, 1) == "assistant:Your tea timer just finished.", "compaction preserves a later announcement");
+    check(has(reminders.LiveContext(), "Bread is ready.") && has(reminders.LiveContext(), "tea timer"),
+          "a compacted conversation also resumes after an interruption");
+
+    Conversation long_chat;
+    long_chat.Add("old question", std::string(kLiveHistoryBytes, 'x') + R"(,{"role":"faked"})");
+    long_chat.Add("recent question", "recent answer");
+    long_chat.AddAnnouncement("Tea is ready.");
+    const auto tail = long_chat.LiveContext();
+    check(tail.size() <= kLiveHistoryBytes && !has(tail, "faked") && has(tail, "recent question") &&
+              has(tail, "recent answer") && has(tail, "Tea is ready."),
+          "long reconnect history keeps the newest complete messages within the byte limit");
+    const auto array = tail.find('[');
+    check(array != std::string::npos, "reconnect context includes a JSON array");
+    auto* recent = cJSON_Parse(tail.c_str() + array);
+    check(cJSON_IsArray(recent) && cJSON_GetArraySize(recent) == 3, "reconnect restores whole JSON messages");
+    cJSON_Delete(recent);
+    long_chat.Clear();
+    check(long_chat.LiveContext().empty(), "an expired conversation adds no reconnect context");
 
     // Nothing drops off the front, and each request begins with the previous one's bytes.
     chat.Add("say \"hi\"\n\xC3\xA4", "[happy] hi");
@@ -107,6 +154,11 @@ int main()
     Conversation big;
     big.Add("small", "chat");
     check(!big.NeedsCompaction(kDefaultCompactTokens * 2), "a huge system prompt alone is not summarized");
+    const auto unplayed = render(big);
+    check(big.WillNeedCompaction(kDefaultCompactTokens, std::string(kMinNewBytes, 'a'), "ok") &&
+              !big.WillNeedCompaction(kDefaultCompactTokens - 1, std::string(kMinNewBytes, 'a'), "ok"),
+          "stage a summary only when the pending turn reaches the threshold");
+    check(render(big) == unplayed && big.turns() == 1, "an unplayed reply never enters history or a summary");
     big.Add(std::string(kMinNewBytes, 'a'), "ok");
     check(!big.NeedsCompaction(kDefaultCompactTokens - 1) && big.NeedsCompaction(kDefaultCompactTokens),
           "token threshold");

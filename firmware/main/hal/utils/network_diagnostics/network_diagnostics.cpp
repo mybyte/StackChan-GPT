@@ -323,7 +323,8 @@ void NetworkDiagnostics::run(const std::shared_ptr<State>& state)
         openai_res = {Status::Reachable,
                       "OpenAI API key not set yet. Configure at " + hal_openai::get_web_config_url(), 0};
     } else {
-        const Headers openai_headers = {{"Authorization", "Bearer " + cfg.apiKey}};
+        Headers openai_headers = {{"Authorization", "Bearer " + cfg.apiKey}};
+        for (const auto& [name, value] : hal_openai::identity_headers()) openai_headers.emplace_back(name, value);
         openai_res                   = probe(cfg.baseUrl + "/models", openai_headers, "", false, state->cancelled);
     }
     {

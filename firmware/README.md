@@ -66,9 +66,23 @@ For HTTP chat, StackChan waits for the final answer after tool calls, removes th
 
 Leave **Speech base URL** blank to use the normal OpenAI endpoint and key. For a separate, keyless speech service, enter its HTTPS base, such as `https://speech.example.com/v1`, set **TTS Model** and **TTS Voice**, and save. StackChan appends `/audio/speech` itself. The separate service receives reply text, the model and the voice. The chat API key stays with the main endpoint. API clients can set or clear `ttsBaseUrl` through `/api/config`.
 
-The speech service must accept `response_format: "pcm"` and `stream_format: "audio"` and return raw, signed 16-bit little-endian mono PCM at 24 kHz. Disable response buffering on any proxy. The 48-frame speaker queue limits playback buffering to about 2.9 seconds. A head tap cancels the download and clears playback.
+The speech service must accept `response_format: "pcm"` and `stream_format: "audio"` and return raw, signed 16-bit little-endian mono PCM at 24 kHz. Disable response buffering on any proxy. The 48-frame speaker queue limits playback buffering to about 2.9 seconds. A head or face tap cancels the download and clears playback. Only completed replies enter conversation history.
 
 Live and Realtime models keep their own audio streams. A text-only fallback uses the same full-reply speech request.
+
+### Spoken timers
+
+Ask StackChan to set a timer or reminder and tell it what the timer is for. In standby, the agent starts speaking on its own when the timer expires. During a conversation, the timer interrupts listening, thinking, or an ordinary reply. Once the agent finishes the announcement, it listens for a follow-up for 10 seconds. Tap the head or face to dismiss the current announcement. For a repeating timer this dismisses the current occurrence. Ask the agent to stop the timer to cancel future occurrences.
+
+Timers that expire together share one announcement. If the chat service truncates the answer, StackChan retries the group in smaller batches. If more timers expire while the agent is preparing or speaking an announcement, they wait and are announced together next. Previously announced repeats leave at least 10 seconds after the last announcement for a spoken response. A repeat that comes due during its own announcement waits another full interval after that announcement ends.
+
+The device sends a one-time system message with each timer's ID, duration, description, and repeat setting. That turn skips microphone capture and tool calls. The agent uses HTTP chat and the configured speech service, including the text fallback model for Live and Realtime. Only the completed announcement goes into conversation history.
+
+StackChan keeps pending timers through automatic idle shutdown by deferring power-off while timers are active. The display can still dim. With a writable microSD card, the robot's [backup key](#choose-how-to-provision-the-backup-key), and a valid clock, the robot saves the complete timer list to `timers.enc` in the card root. It encrypts descriptions, IDs, deadlines and repeat settings together using AES-256-GCM. The list supports up to 64 timers within an 8 KiB snapshot. Use short descriptions.
+
+After each startup, StackChan waits for the first successful network time sync before reading or writing saved timers. This prevents an inaccurate hardware clock from triggering early or late announcements. New countdowns can run in memory while waiting. Once synchronized, StackChan resumes future timers and announces missed timers together. For a repeating timer it reports how many intervals passed and resumes the repeat. A clock adjustment during normal operation leaves running countdowns unchanged.
+
+While Wi-Fi is down, due timers wait for reconnection. After a chat or speech failure, StackChan retries after 5, 20 and 60 seconds, then waits for a reconnect or restart. If an announcement fails in standby, the microphone stays closed. Spoken alerts require working chat and speech services. There is no separate alarm. Without usable storage, timers continue in memory and the robot retries the encrypted backup. An unreadable backup is preserved. Writes run in the background, so sudden power loss can lose the latest edit or replay a recently delivered reminder.
 
 ### Local wake word
 
@@ -110,7 +124,7 @@ Use authenticated `GET /api/system-prompt` to read the prompt and `POST /api/sys
 
 ### Conversation memory
 
-StackChan keeps the whole conversation. In Live and Realtime mode the server holds it for the length of the session, so token summaries only affect what the robot itself keeps. The quiet-time reset and recaps work in both modes.
+StackChan keeps completed turns locally. In Live and Realtime mode the server holds the conversation for the length of the session. A new connection receives up to 8 KiB of recent dialogue, including any delivered timer announcement, as background for follow-ups. The quiet-time reset and recaps work in both modes.
 
 - **Summaries.** Once the conversation reaches 30,000 tokens, the model summarizes it in the background and the summary replaces the older messages. Between summaries the start of each request stays the same, so a server that caches prompts can reuse it.
 - **Fresh starts.** After five quiet minutes the next conversation starts from scratch.
@@ -121,6 +135,12 @@ Set the token limit and the quiet time under **Summarize chat at (tokens)** and 
 Each recap is encrypted on the card with AES-256-GCM, using the [backup key](#choose-how-to-provision-the-backup-key) that stays in the robot. Removing the card does not reveal them. A robot without that key saves no recaps, and recaps encrypted with another key cannot be read and are replaced by new ones. At boot the firmware encrypts recaps that an earlier build saved in plain text, and zeroes the plain files before deleting them. Copies that the earlier build had already deleted may still be recoverable from the card.
 
 Chat requests carry one random per-robot ID as `prompt_cache_key` and `x-session-affinity`, so a server that uses either can route them to where the prompt is cached.
+
+Every request to your AI services, including transcription, speech, wake checks and a separate speech or wake server, carries these headers:
+
+- `X-Client-Id`: the same per-robot ID.
+- `X-Conversation-Id`: a random ID that lasts until the quiet time passes. A summary starts a new one, and so does a restart.
+- `X-Predecessor-Conversation-Id`: sent after a summary, naming the conversation that was summarized.
 
 ### Firmware updates over Wi-Fi
 
@@ -258,8 +278,8 @@ Alternatively set `CJSON_DIR` to a checkout of cJSON v1.7.19. See
 
 Ask StackChan to dance (or dance to the music). The LLM calls `self.robot.dance`, which estimates
 BPM from microphone onset energy (default 120), then drives Feetech yaw/pitch servos and the left/right
-neon strips in sync with the beat for 45 seconds by default (`stop=true` ends early). Local wake detection pauses
-for the dance; listening and thinking LED patterns are overridden. See
+neon strips in sync with the beat for 45 seconds by default. Say “stop dancing” during follow-up listening or tap the head or face to stop early. Local wake detection pauses
+for the dance and the dance lights take priority. See
 [v1.8.9 dance notes](../docs/DANCE_v1.8.9.md).
 
 ## Deterministic idle camera tracking (v1.8.7)

@@ -6,6 +6,7 @@
 #include "openai_protocol.h"
 #include "hal_openai.h"
 #include "openai_https.h"
+#include "openai_http_io.h"
 #include "openai_prompt.h"
 #include "openai_speech.h"
 #include "tls_endpoint.h"
@@ -47,14 +48,10 @@ static const char* TAG = "OpenaiProtocol";
 
 namespace {
 
-constexpr int kInputSampleRate     = 16000;
+constexpr int kInputSampleRate     = openai_capture::kSampleRate;
 constexpr int kLiveSampleRate      = 24000;
 constexpr int kFrameDurationMs     = OPUS_FRAME_DURATION_MS;  // 60 ms
-constexpr size_t kMaxPrerollFrames = 8;                       // 480 ms pre-roll
-constexpr int kMinSpeechMs           = 180;   // Minimum speech before an utterance is eligible
-constexpr int kSilenceTimeoutMs      = 840;   // Active-listen silence hangover
-constexpr int kMaxUtteranceMs        = 12000; // 12s max utterance
-constexpr int kNoSpeechTimeoutMs     = 10000; // 10s active listening window before Standby
+constexpr int kNoSpeechTimeoutMs   = openai_capture::kNoSpeechTimeoutMs;
 constexpr int kHttpTimeoutMs       = 35000;
 constexpr int kHttpReadPollMs      = 500;
 constexpr char kWakeSpeakerQuery[] = "?match_speakers=true";
@@ -362,7 +359,8 @@ void wait_for_main_loop_drain()
 }
 
 esp_http_client_handle_t create_https_post(const std::string& url, std::string& out_error,
-                                           int timeout_ms, int rx_size = 4096, int tx_size = 2048)
+                                           int timeout_ms, bool async = false, int rx_size = 4096, int tx_size = 2048,
+                                           const openai_identity::Ids* ids = nullptr)
 {
     esp_http_client_config_t config = {};
     if (!hal_openai::configure_https(config, url)) {
@@ -370,11 +368,20 @@ esp_http_client_handle_t create_https_post(const std::string& url, std::string& 
         return nullptr;
     }
     config.method         = HTTP_METHOD_POST;
+    config.is_async       = async;
     config.timeout_ms     = timeout_ms;
     config.buffer_size    = rx_size;
     config.buffer_size_tx = tx_size;
     auto* client = esp_http_client_init(&config);
-    if (!client) out_error = "Failed to initialize HTTPS client";
+    if (!client) {
+        out_error = "Failed to initialize HTTPS client";
+        return nullptr;
+    }
+    // Every HTTP request the assistant sends is created here. ids names a conversation other than
+    // the open one, for work that outlives it.
+    for (const auto& [name, value] : ids ? hal_openai::identity_headers(*ids) : hal_openai::identity_headers()) {
+        esp_http_client_set_header(client, name, value.c_str());
+    }
     return client;
 }
 
@@ -394,10 +401,10 @@ auto read_until_ready(Cancelled cancelled, int timeout_ms, Read read)
 bool perform_http_json_post(const std::string& url, const std::string& api_key, const std::string& json_body,
                             std::string& response_body, int& http_status, std::string& out_error,
                             const std::atomic<bool>& cancelled, int timeout_ms = kHttpTimeoutMs,
-                            const std::string& cache_key = {})
+                            const std::string& cache_key = {}, const openai_identity::Ids* ids = nullptr)
 {
     if (cancelled.load()) return false;
-    auto* client = create_https_post(url, out_error, timeout_ms);
+    auto* client = create_https_post(url, out_error, timeout_ms, true, 4096, 2048, ids);
     if (!client) return false;
 
     std::string auth_header = "Bearer " + api_key;
@@ -406,24 +413,22 @@ bool perform_http_json_post(const std::string& url, const std::string& api_key, 
     // Providers that route on this header send the request where its prefix is already cached.
     if (!cache_key.empty()) esp_http_client_set_header(client, "x-session-affinity", cache_key.c_str());
 
-    esp_err_t err = esp_http_client_open(client, json_body.size());
+    const auto is_cancelled = [&cancelled]() { return cancelled.load(); };
+    esp_err_t err = openai_http::open(client, json_body.size(), timeout_ms, is_cancelled);
     if (err != ESP_OK) {
         out_error = std::string("HTTP open failed: ") + esp_err_to_name(err);
-        esp_http_client_cleanup(client);
+        if (client) esp_http_client_cleanup(client);
         return false;
     }
 
-    int written = cancelled.load() ? -1 : esp_http_client_write(client, json_body.data(), json_body.size());
-    if (written < 0 || static_cast<size_t>(written) != json_body.size()) {
+    esp_http_client_set_timeout_ms(client, kHttpReadPollMs);
+    if (!openai_http::write_all(client, json_body.data(), json_body.size(), is_cancelled, timeout_ms)) {
         out_error = "HTTP write failed";
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
         return false;
     }
 
-    // Keep the normal server timeout, but poll so the worker can leave on cancellation.
-    esp_http_client_set_timeout_ms(client, kHttpReadPollMs);
-    const auto is_cancelled = [&cancelled]() { return cancelled.load(); };
     if (read_until_ready(is_cancelled, timeout_ms, [&]() { return esp_http_client_fetch_headers(client); }) < 0) {
         out_error = "HTTP response headers unavailable";
         esp_http_client_close(client);
@@ -503,7 +508,8 @@ struct SummaryJob {
     std::string api_key;
     std::string body;
     std::string cache_key;
-    std::string summary;  // Empty if the request failed.
+    openai_identity::Ids ids;  // The conversation being written up, which may be over when this is sent.
+    std::string summary;       // Empty if the request failed.
     openai_conversation::Conversation::Mark mark{};  // Compaction: what the summary replaces.
     std::string when;                                // Recap: when the conversation ended.
     int save_attempts = 0;
@@ -520,7 +526,7 @@ void run_summary(SummaryJob& job)
     std::string error;
     int status = 0;
     if (perform_http_json_post(job.url, job.api_key, job.body, response, status, error, job.cancelled,
-                               kSummaryTimeoutMs, job.cache_key)) {
+                               kSummaryTimeoutMs, job.cache_key, &job.ids)) {
         cJSON* root    = cJSON_Parse(response.c_str());
         cJSON* choice  = cJSON_GetArrayItem(cJSON_GetObjectItem(root, "choices"), 0);
         cJSON* content = cJSON_GetObjectItem(cJSON_GetObjectItem(choice, "message"), "content");
@@ -582,8 +588,12 @@ OpenaiProtocol::OpenaiProtocol()
 
 OpenaiProtocol::~OpenaiProtocol()
 {
-    abort_requested_ = true;
-    worker_stopping_ = true;
+    {
+        std::lock_guard<std::mutex> lock(audio_mutex_);
+        abort_requested_ = true;
+        worker_stopping_ = true;
+        CancelPendingToolLocked();
+    }
     if (worker_events_) {
         xEventGroupSetBits(worker_events_, kEventStopWorker | kEventLiveResponseDone);
     }
@@ -617,11 +627,12 @@ OpenaiProtocol::~OpenaiProtocol()
     }
 }
 
-bool OpenaiProtocol::Start()
+bool OpenaiProtocol::EnsureWorker()
 {
-    ESP_LOGI(TAG, "Starting OpenaiProtocol (Agent.ai direct OpenAI backend)");
-
-    if (worker_task_ == nullptr) {
+    if (CanProcessTurns()) return true;
+    if (worker_stopping_.load()) return false;
+    if (!worker_events_) worker_events_ = xEventGroupCreate();
+    if (worker_events_) {
         // Must stay in internal SRAM: NVS / SPI flash asserts if this stack is in PSRAM
         // (CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY would otherwise place it there).
         constexpr size_t kWorkerStackSize = 10240;
@@ -642,19 +653,29 @@ bool OpenaiProtocol::Start()
                 },
                 "openai_worker", kWorkerStackSize, this, 4, worker_task_stack_, worker_task_buffer_, 1);
         }
-        if (worker_task_ == nullptr) {
-            ESP_LOGE(TAG, "Failed to create openai_worker task in internal SRAM!");
-        } else {
-            ESP_LOGI(TAG, "openai_worker task started (internal SRAM stack=%u bytes)",
-                     static_cast<unsigned>(kWorkerStackSize));
-        }
     }
-
-    if (on_connected_) {
-        on_connected_();
+    if (!worker_task_) {
+        heap_caps_free(worker_task_stack_);
+        heap_caps_free(worker_task_buffer_);
+        worker_task_stack_ = nullptr;
+        worker_task_buffer_ = nullptr;
+        ESP_LOGE(TAG, "Failed to allocate OpenAI worker resources");
+        SetError("AI worker unavailable. Tap head to retry.");
+        return false;
     }
+    ESP_LOGI(TAG, "OpenAI worker started");
+    error_occurred_ = false;
+    if (on_connected_) on_connected_();
+    return true;
+}
 
+bool OpenaiProtocol::Start()
+{
+    ESP_LOGI(TAG, "Starting OpenaiProtocol (Agent.ai direct OpenAI backend)");
+
+    const bool ready = EnsureWorker();
     const bool portal_ready = hal_openai::start_web_config_server();
+    if (!ready) return false;
     if (!hal_openai::has_api_key()) {
         std::string message = portal_ready ? "Set OpenAI Key at:\n" + hal_openai::get_web_config_url()
                                            : "HTTPS unavailable. Open SETUP > Agent.ai";
@@ -676,6 +697,7 @@ bool OpenaiProtocol::Start()
 
 bool OpenaiProtocol::OpenAudioChannel()
 {
+    if (!EnsureWorker()) return false;
     error_occurred_     = false;
     channel_opened_     = true;
     last_incoming_time_ = std::chrono::steady_clock::now();
@@ -693,19 +715,18 @@ void OpenaiProtocol::CloseAudioChannel(bool send_goodbye)
         std::lock_guard<std::mutex> lock(audio_mutex_);
         listening_       = false;
         abort_requested_ = true;
+        CancelPendingToolLocked();
+        discard_response_ = true;
+        live_turn_active_ = false;
         channel_opened_  = false;
         hal_openai::set_thinking_led_active(false);
-        preroll_frames_.clear();
-        utterance_pcm_.clear();
+        capture_.Reset();
         ready_pcm_.clear();
-        speech_detected_ = false;
-        speech_ms_       = 0;
-        silence_ms_      = 0;
-        listen_wait_ms_  = 0;
+        ready_timers_.clear();
     }
 
     if (worker_events_) {
-        xEventGroupSetBits(worker_events_, kEventLiveResponseDone | kEventCloseLiveWs);
+        xEventGroupSetBits(worker_events_, kEventLiveStarted | kEventLiveResponseDone | kEventCloseLiveWs);
     }
 
     if (on_audio_channel_closed_) {
@@ -750,13 +771,7 @@ void OpenaiProtocol::StartCapture(ListeningMode mode, bool resume_turn)
         }
         listening_mode_ = mode;
         last_incoming_time_ = std::chrono::steady_clock::now();
-        preroll_frames_.clear();
-        utterance_pcm_.clear();
-        utterance_pcm_.reserve(kInputSampleRate * 6);
-        speech_detected_ = false;
-        speech_ms_       = 0;
-        silence_ms_      = 0;
-        listen_wait_ms_  = 0;
+        capture_.Begin();
         listening_      = true;
     }
 
@@ -780,15 +795,15 @@ void OpenaiProtocol::SendStopListening()
     bool has_audio = false;
     {
         std::lock_guard<std::mutex> lock(audio_mutex_);
-        if (!utterance_pcm_.empty() && speech_ms_ >= kMinSpeechMs) {
-            ready_pcm_ = std::move(utterance_pcm_);
-            utterance_pcm_.clear();
+        auto pcm = capture_.Take();
+        if (!pcm.empty()) {
+            ready_pcm_ = std::move(pcm);
             has_audio = true;
         }
     }
 
     if (has_audio) {
-        xEventGroupSetBits(worker_events_, kEventProcessUtterance);
+        xEventGroupSetBits(worker_events_, kEventProcessTurn);
     }
 }
 
@@ -798,11 +813,14 @@ void OpenaiProtocol::SendAbortSpeaking(AbortReason reason)
     {
         std::lock_guard<std::mutex> lock(audio_mutex_);
         abort_requested_ = true;
+        CancelPendingToolLocked();
         if (reason == kAbortReasonUserInterrupt) {
             discard_response_ = true;
             listening_ = false;
             live_turn_active_ = false;
+            capture_.Reset();
             ready_pcm_.clear();
+            ready_timers_.clear();
             hal_openai::set_thinking_led_active(false);
         }
     }
@@ -813,6 +831,18 @@ void OpenaiProtocol::SendAbortSpeaking(AbortReason reason)
             xEventGroupSetBits(worker_events_, kEventLiveResponseDone);
         }
     }
+}
+
+void OpenaiProtocol::QueueTimerTurn(std::vector<tools::ReminderInfo_t> timers)
+{
+    // The main loop has stopped capture and cancelled the previous response.
+    // The old worker may still be unwinding. Only it can clear the abort flags.
+    {
+        std::lock_guard<std::mutex> lock(audio_mutex_);
+        timer_result_ = tools::DeliveryResult::Failed;
+        ready_timers_ = std::move(timers);
+    }
+    xEventGroupSetBits(worker_events_, kEventProcessTurn);
 }
 
 void OpenaiProtocol::SendMcpMessage(const std::string& message)
@@ -826,12 +856,11 @@ bool OpenaiProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet)
         return false;
     }
 
-    // While dancing, feed mic PCM to the beat tracker and skip wake / STT capture.
-    if (robot_dance::is_active()) {
-        if (!packet->pcm.empty()) {
-            robot_dance::feed_pcm(packet->pcm.data(), packet->pcm.size(), kInputSampleRate);
-        }
-        return true;
+    // Keep beat tracking active, but allow a spoken stop command during the
+    // follow-up window. Standby still uses only the local dance detector.
+    const bool dancing = robot_dance::is_active();
+    if (dancing && !packet->pcm.empty()) {
+        robot_dance::feed_pcm(packet->pcm.data(), packet->pcm.size(), kInputSampleRate);
     }
 
     // The local detector handles standby. Dropping queued frames is not a protocol error.
@@ -861,7 +890,10 @@ bool OpenaiProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet)
         s_noise_floor_rms = std::clamp((s_noise_floor_rms * 7 + rms) / 8, 60, 360);
     }
     const int dynamic_rms_threshold = std::max(240, (s_noise_floor_rms * 5) / 4);
-    const bool voice_frame = (rms >= dynamic_rms_threshold) || (afe_vad && rms >= s_noise_floor_rms + 80);
+    bool voice_frame = (rms >= dynamic_rms_threshold) || (afe_vad && rms >= s_noise_floor_rms + 80);
+#if CONFIG_USE_AUDIO_PROCESSOR
+    if (dancing && !afe_vad) voice_frame = false;  // A loud beat alone is not a request.
+#endif
 
     bool trigger_process = false;
     bool trigger_timeout = false;
@@ -877,55 +909,21 @@ bool OpenaiProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet)
             s_log_counter = 0;
             ESP_LOGI(TAG,
                      "Mic status: rms=%d, noise_floor=%d, thr=%d, afe_vad=%d, speech_detected=%d, speech_ms=%d",
-                     rms, s_noise_floor_rms, dynamic_rms_threshold, afe_vad, speech_detected_, speech_ms_);
+                     rms, s_noise_floor_rms, dynamic_rms_threshold, afe_vad, capture_.Started(), capture_.SpeechMs());
         }
 
-        if (!speech_detected_) {
-            if (voice_frame) {
-                speech_detected_ = true;
-                speech_ms_       = kFrameDurationMs;
-                silence_ms_      = 0;
-                for (const auto& frame : preroll_frames_) {
-                    utterance_pcm_.insert(utterance_pcm_.end(), frame.begin(), frame.end());
-                }
-                preroll_frames_.clear();
-                utterance_pcm_.insert(utterance_pcm_.end(), packet->pcm.begin(), packet->pcm.end());
-                ESP_LOGI(TAG, "Speech start detected (rms=%d, thr=%d, afe_vad=%d)", rms,
-                         dynamic_rms_threshold, afe_vad);
-            } else {
-                preroll_frames_.push_back(std::move(packet->pcm));
-                if (preroll_frames_.size() > kMaxPrerollFrames) {
-                    preroll_frames_.pop_front();
-                }
-                listen_wait_ms_ += kFrameDurationMs;
-                if (listening_mode_ == kListeningModeAutoStop && listen_wait_ms_ >= kNoSpeechTimeoutMs) {
-                    trigger_timeout = true;
-                }
-            }
-        } else {
-            utterance_pcm_.insert(utterance_pcm_.end(), packet->pcm.begin(), packet->pcm.end());
-            if (voice_frame) {
-                speech_ms_ += kFrameDurationMs;
-                silence_ms_ = 0;
-            } else {
-                silence_ms_ += kFrameDurationMs;
-            }
-
-            const int total_captured_ms = speech_ms_ + silence_ms_;
-            const bool auto_stop        = listening_mode_ == kListeningModeAutoStop;
-            if ((auto_stop && silence_ms_ >= kSilenceTimeoutMs) || total_captured_ms >= kMaxUtteranceMs) {
-                if (speech_ms_ >= kMinSpeechMs) {
-                    ready_pcm_ = std::move(utterance_pcm_);
-                    utterance_pcm_.clear();
-                    trigger_process = true;
-                } else {
-                    utterance_pcm_.clear();
-                }
-                speech_detected_ = false;
-                speech_ms_       = 0;
-                silence_ms_      = 0;
-                listen_wait_ms_  = 0;
-            }
+        const bool started = capture_.Started();
+        const auto result = capture_.Feed(std::move(packet->pcm), voice_frame,
+                                          listening_mode_ == kListeningModeAutoStop, now_us);
+        if (!started && capture_.Started()) {
+            ESP_LOGI(TAG, "Speech start detected (rms=%d, thr=%d, afe_vad=%d)", rms,
+                     dynamic_rms_threshold, afe_vad);
+        }
+        if (result == openai_capture::Result::Ready) {
+            ready_pcm_ = capture_.Take();
+            trigger_process = true;
+        } else if (result == openai_capture::Result::Timeout) {
+            trigger_timeout = true;
         }
     }
 
@@ -939,7 +937,7 @@ bool OpenaiProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet)
     if (trigger_process) {
         ESP_LOGI(TAG, "End of speech detected; sending to OpenAI");
         listening_ = false;
-        xEventGroupSetBits(worker_events_, kEventProcessUtterance);
+        xEventGroupSetBits(worker_events_, kEventProcessTurn);
     }
 
     return true;
@@ -1123,9 +1121,10 @@ void OpenaiProtocol::WorkerLoop()
 {
     while (true) {
         // Keep checking while a conversation is open or being written up, so it ends on time.
-        const TickType_t wait = conversation_.empty() && !recap_ ? portMAX_DELAY : pdMS_TO_TICKS(kIdlePollMs);
+        const bool watch_quiet = !conversation_.empty() || recap_ || hal_openai::conversations().Open();
+        const TickType_t wait  = watch_quiet ? pdMS_TO_TICKS(kIdlePollMs) : portMAX_DELAY;
         constexpr EventBits_t kWorkerEvents =
-            kEventProcessUtterance | kEventStopWorker | kEventCloseLiveWs | kEventConfirmWakeWord;
+            kEventProcessTurn | kEventStopWorker | kEventCloseLiveWs | kEventConfirmWakeWord;
         // A timeout returns whatever else is set, so keep only the events handled here.
         const EventBits_t bits = xEventGroupWaitBits(worker_events_, kWorkerEvents, pdTRUE, pdFALSE, wait) &
                                  kWorkerEvents;
@@ -1135,26 +1134,28 @@ void OpenaiProtocol::WorkerLoop()
         if ((bits & kEventCloseLiveWs) && live_ws_) {
             CloseLiveWebSocket();
         }
-        if (bits & kEventProcessUtterance) {
+        if (bits & kEventProcessTurn) {
             std::vector<int16_t> pcm;
+            std::vector<tools::ReminderInfo_t> timers;
             {
                 std::lock_guard<std::mutex> lock(audio_mutex_);
-                pcm = std::move(ready_pcm_);
-                ready_pcm_.clear();
-                if (!pcm.empty() && channel_opened_.load()) {
-                    // Reopening the microphone must leave the previous turn cancelled.
+                pcm.swap(ready_pcm_);
+                timers.swap(ready_timers_);
+                if ((!pcm.empty() || !timers.empty()) && channel_opened_.load()) {
+                    // Reopening the channel must leave the previous turn cancelled.
                     abort_requested_ = false;
                     discard_response_ = false;
                 }
             }
-            if (!pcm.empty()) {
-                ProcessUtterance(std::move(pcm));
+            if (!pcm.empty() || !timers.empty()) {
+                ProcessTurn(std::move(pcm), timers);
             }
         }
         if (bits && (!channel_opened_.load() || discard_response_.load()) && live_ws_) {
             CloseLiveWebSocket();
         }
         if (bits & kEventConfirmWakeWord) {
+            EndConversationIfIdle();  // So the check is not counted to a conversation that has timed out.
             ProcessWakeCandidate();
         }
         EndConversationIfIdle();
@@ -1162,7 +1163,25 @@ void OpenaiProtocol::WorkerLoop()
     }
 }
 
-void OpenaiProtocol::ProcessUtterance(std::vector<int16_t>&& pcm)
+struct OpenaiProtocol::ChatReply {
+    bool truncated = false;
+    std::string text;
+    std::string emotion;
+    std::string tagged_text;
+    int total_tokens = 0;
+
+    // Keep the exact request prefix, including tool calls, only when a summary
+    // is due. Its cJSON string references borrow instructions and clock.
+    struct SummaryInput {
+        std::string instructions;
+        std::string clock;
+        std::unique_ptr<cJSON, decltype(&cJSON_Delete)> messages{nullptr, cJSON_Delete};
+        std::unique_ptr<cJSON, decltype(&cJSON_Delete)> tools{nullptr, cJSON_Delete};
+    };
+    std::unique_ptr<SummaryInput> summary;
+};
+
+void OpenaiProtocol::ProcessTurn(std::vector<int16_t>&& pcm, const std::vector<tools::ReminderInfo_t>& timers)
 {
     if (!channel_opened_.load() || abort_requested_.load()) {
         return;
@@ -1186,6 +1205,7 @@ void OpenaiProtocol::ProcessUtterance(std::vector<int16_t>&& pcm)
     // Read every turn, so a change in the admin portal applies without a restart.
     const auto settings = hal_openai::get_config();
     conversation_.SetLimits(openai_conversation::limits(settings.compactTokens, settings.idleMinutes));
+    ApplyCompaction();  // Before any request, so that a whole turn reports one conversation.
 
     std::string transcript;
     std::string error_msg;
@@ -1206,7 +1226,9 @@ void OpenaiProtocol::ProcessUtterance(std::vector<int16_t>&& pcm)
         });
     }
 
-    if (IsLiveModelConfigured()) {
+    // Live and Realtime accept microphone audio on this path. A timer uses the
+    // existing text model and speech endpoint and never generates a user transcript.
+    if (timers.empty() && is_live_model(settings.chatModel)) {
         std::string live_error;
         if (StreamUtteranceOverLiveWs(pcm, live_error)) {
             return;
@@ -1217,60 +1239,26 @@ void OpenaiProtocol::ProcessUtterance(std::vector<int16_t>&& pcm)
             return;
         }
     } else if (live_ws_) {
-        // Free TLS/socket RAM before Whisper multipart upload on the HTTP chat path.
+        // Free TLS/socket RAM before the HTTP request.
         CloseLiveWebSocket();
     }
 
-    ESP_LOGI(TAG, "Uploading %u PCM samples (%u bytes) to OpenAI Whisper...",
-             static_cast<unsigned>(pcm.size()), static_cast<unsigned>(pcm.size() * 2));
-    if (!TranscribeWav(pcm, transcript, error_msg)) {
+    if (timers.empty() && !RecognizeSpeech(pcm, transcript)) return;
+    if (abort_requested_.load()) return;
+    TouchConversation();
+
+    ChatReply reply;
+    if (!RunChatCompletion(settings, transcript, timers, reply, error_msg)) {
         if (abort_requested_.load()) {
             return;
         }
-        ESP_LOGE(TAG, "Whisper transcription failed: %s", error_msg.c_str());
-        EmitEmotion("sad");
-        EmitTtsState("start");
-        EmitTtsState("sentence_start", error_msg.c_str());
-        vTaskDelay(pdMS_TO_TICKS(2500));
-        EmitTtsState("stop");
-        return;
-    }
-
-    pcm.clear();
-    pcm.shrink_to_fit();
-
-    auto resume_listening = [this]() {
-        // Empty recognition resumes capture without a LISTENING state change.
-        Application::GetInstance().ScheduleResponseUpdate([]() {
-            if (auto* display = Board::GetInstance().GetDisplay()) {
-                display->SetChatMessage("thinking", "");
+        if (timers.size() > 1 && reply.truncated) {
+            {
+                std::lock_guard<std::mutex> lock(audio_mutex_);
+                if (abort_requested_.load()) return;
+                timer_result_ = tools::DeliveryResult::Truncated;
             }
-        });
-        StartCapture(listening_mode_.load(), true);
-    };
-
-    size_t first = transcript.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos) {
-        ESP_LOGI(TAG, "Empty transcription; resuming listening");
-        resume_listening();
-        return;
-    }
-    transcript.erase(0, first);
-
-    ESP_LOGI(TAG, "User said: \"%s\"", transcript.c_str());
-    conversation_.Touch(esp_timer_get_time());
-    EmitSttText(transcript);
-
-    if (abort_requested_.load()) {
-        resume_listening();
-        return;
-    }
-
-    std::string reply_text;
-    std::string emotion = "happy";
-    const auto cfg = hal_openai::get_config();
-    if (!RunChatCompletionWithTools(cfg, transcript, reply_text, emotion, error_msg)) {
-        if (abort_requested_.load()) {
+            EmitTtsState("stop");
             return;
         }
         ESP_LOGE(TAG, "Chat completion failed: %s", error_msg.c_str());
@@ -1283,7 +1271,7 @@ void OpenaiProtocol::ProcessUtterance(std::vector<int16_t>&& pcm)
     }
 
     if (abort_requested_.load()) {
-        resume_listening();
+        if (timers.empty()) ResumeListening();
         return;
     }
 
@@ -1296,13 +1284,15 @@ void OpenaiProtocol::ProcessUtterance(std::vector<int16_t>&& pcm)
 
     // Enter kDeviceStateSpeaking and wait for main loop to finish UI state transition before pushing TTS packets
     hal_openai::set_thinking_led_active(false);
-    EmitEmotion(emotion);
+    const auto& reply_text = reply.text;
+    EmitEmotion(reply.emotion);
     EmitTtsState("start");
     EmitTtsState("sentence_start", reply_text.c_str());
     wait_for_main_loop_drain();
 
     // Give the voice model the entire final answer. Only the returning PCM is streamed.
-    if (!StreamTtsAudio(cfg, reply_text, error_msg) && !abort_requested_.load()) {
+    const bool streamed = StreamTtsAudio(settings, reply_text, error_msg);
+    if (!streamed && !abort_requested_.load()) {
         ESP_LOGE(TAG, "TTS failed: %s", error_msg.c_str());
     }
 
@@ -1312,20 +1302,92 @@ void OpenaiProtocol::ProcessUtterance(std::vector<int16_t>&& pcm)
         wait_ms += 50;
     }
 
-    conversation_.Touch(esp_timer_get_time());  // The quiet time starts after the reply.
+    bool delivered;
+    {
+        // Serialize the acknowledgement with interruption and queue replacement.
+        // A cancelled worker must never acknowledge a subsequent timer batch.
+        std::lock_guard<std::mutex> lock(audio_mutex_);
+        delivered = streamed && !abort_requested_.load() && audio_svc.PlaybackSucceeded();
+        if (!timers.empty() && delivered) timer_result_ = tools::DeliveryResult::Delivered;
+    }
+    if (!timers.empty() && delivered) {
+        // Only a completed announcement belongs in history. Never feed its
+        // one-shot system instruction back into a future request or summary.
+        conversation_.AddAnnouncement(reply_text);
+        hal_openai::set_conversation_stats(conversation_.turns(), static_cast<int>(conversation_.bytes() / 4));
+        CompactHistory(settings);
+    } else if (timers.empty() && delivered) {
+        // Keep the original emotion tag, but only after all speech reached the speaker.
+        conversation_.Add(transcript, reply.tagged_text);
+        hal_openai::set_conversation_stats(
+            conversation_.turns(), reply.total_tokens > 0 ? reply.total_tokens : static_cast<int>(conversation_.bytes() / 4));
+        if (reply.summary && conversation_.NeedsCompaction(reply.total_tokens)) {
+            StartCompaction(settings, reply.summary->messages.get(), reply.summary->tools.get());
+        }
+    }
+    TouchConversation();  // The quiet time starts after the reply.
 
     // Speaking -> Listening re-arms SendStartListening(), giving a fresh 10 s follow-up window
     EmitTtsState("stop");
 }
 
+bool OpenaiProtocol::RecognizeSpeech(std::vector<int16_t>& pcm, std::string& transcript)
+{
+    std::string error_msg;
+    ESP_LOGI(TAG, "Uploading %u PCM samples (%u bytes) to OpenAI Whisper...",
+             static_cast<unsigned>(pcm.size()), static_cast<unsigned>(pcm.size() * 2));
+    if (!TranscribeWav(pcm, transcript, error_msg)) {
+        if (abort_requested_.load()) {
+            return false;
+        }
+        ESP_LOGE(TAG, "Whisper transcription failed: %s", error_msg.c_str());
+        EmitEmotion("sad");
+        EmitTtsState("start");
+        EmitTtsState("sentence_start", error_msg.c_str());
+        vTaskDelay(pdMS_TO_TICKS(2500));
+        EmitTtsState("stop");
+        return false;
+    }
+
+    pcm.clear();
+    pcm.shrink_to_fit();
+
+    size_t first = transcript.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) {
+        ESP_LOGI(TAG, "Empty transcription; resuming listening");
+        ResumeListening();
+        return false;
+    }
+    transcript.erase(0, first);
+
+    ESP_LOGI(TAG, "User said: \"%s\"", transcript.c_str());
+    EmitSttText(transcript);
+
+    if (abort_requested_.load()) {
+        ResumeListening();
+        return false;
+    }
+    return true;
+}
+
+void OpenaiProtocol::ResumeListening()
+{
+    // Empty recognition resumes capture without a LISTENING state change.
+    {
+        std::lock_guard<std::mutex> lock(audio_mutex_);
+        if (discard_response_.load()) return;
+        Application::GetInstance().ScheduleResponseUpdate([]() {
+            if (auto* display = Board::GetInstance().GetDisplay()) {
+                display->SetChatMessage("thinking", "");
+            }
+        });
+    }
+    StartCapture(listening_mode_.load(), true);
+}
+
 // ---------------------------------------------------------------------------------------------
 // GPT-Live / Realtime WebSocket
 // ---------------------------------------------------------------------------------------------
-
-bool OpenaiProtocol::IsLiveModelConfigured() const
-{
-    return is_live_model(hal_openai::get_config().chatModel);
-}
 
 bool OpenaiProtocol::EnsureLiveWebSocketConnected(std::string& out_error)
 {
@@ -1366,6 +1428,9 @@ bool OpenaiProtocol::EnsureLiveWebSocketConnected(std::string& out_error)
 
     auto try_connect = [&](bool force_realtime) -> bool {
         CloseLiveWebSocket();
+        // The socket has no prior turns. Restore only recorded dialogue once,
+        // separate from the stable prompt so each new turn can reuse this socket.
+        live_context_ = conversation_.LiveContext();
 
         live_ws_ = network->CreateWebSocket(1);
         if (!live_ws_) {
@@ -1375,6 +1440,7 @@ bool OpenaiProtocol::EnsureLiveWebSocketConnected(std::string& out_error)
 
         std::string auth_hdr = "Bearer " + cfg.apiKey;
         live_ws_->SetHeader("Authorization", auth_hdr.c_str());
+        for (const auto& [name, value] : hal_openai::identity_headers()) live_ws_->SetHeader(name, value.c_str());
         live_ws_->SetReceiveBufferSize(16384);
         live_ws_->OnData([this](const char* data, size_t len, bool binary) {
             if (!binary) {
@@ -1414,7 +1480,7 @@ bool OpenaiProtocol::EnsureLiveWebSocketConnected(std::string& out_error)
         if (!is_rt) {
             // GPT-Live (/v1/live/sessions): send session.start first, then wait for session.started
             const auto prefix = openai_prompt::time_prefix();
-            const auto timed_instructions = prefix + instructions;
+            const auto timed_instructions = prefix + instructions + live_context_;
             cJSON* start_ev = cJSON_CreateObject();
             cJSON_AddStringToObject(start_ev, "type", "session.start");
             cJSON_AddStringToObject(start_ev, "event_id", "event_start");
@@ -1490,7 +1556,7 @@ bool OpenaiProtocol::EnsureLiveWebSocketConnected(std::string& out_error)
             return false;
         }
 
-        const auto timed_instructions = openai_prompt::time_prefix() + instructions;
+        const auto timed_instructions = openai_prompt::time_prefix() + instructions + live_context_;
         cJSON* update  = cJSON_CreateObject();
         cJSON_AddStringToObject(update, "type", "session.update");
         cJSON* session = cJSON_CreateObject();
@@ -1573,6 +1639,7 @@ bool OpenaiProtocol::EnsureLiveWebSocketConnected(std::string& out_error)
 void OpenaiProtocol::CloseLiveWebSocket()
 {
     std::string().swap(live_instructions_);
+    std::string().swap(live_context_);
     const bool was_ready    = live_session_ready_.exchange(false);
     live_turn_active_       = false;
     live_speaking_          = false;
@@ -1645,6 +1712,7 @@ void OpenaiProtocol::HandleLiveServerEvent(const char* data, size_t len)
                 auto& audio_svc = Application::GetInstance().GetAudioService();
                 for (auto& chunk : ready_chunks) {
                     if (!audio_svc.PushPcmToPlaybackQueue(std::move(chunk), kLiveSampleRate, true, &abort_requested_)) {
+                        live_playback_failed_ = true;
                         break;
                     }
                 }
@@ -1672,6 +1740,11 @@ void OpenaiProtocol::HandleLiveServerEvent(const char* data, size_t len)
     } else if (type == "response.output_audio_transcript.done" || type == "response.audio_transcript.done") {
         cJSON* transcript = cJSON_GetObjectItem(root, "transcript");
         if (live_turn_active_.load() && cJSON_IsString(transcript) && transcript->valuestring[0] != '\0') {
+            {
+                std::lock_guard<std::mutex> lock(live_mutex_);
+                // Some endpoints only send the completed transcription.
+                if (live_transcript_accum_.empty()) live_transcript_accum_ = transcript->valuestring;
+            }
             EmitTtsState("sentence_start", transcript->valuestring);
         }
     } else if (type == "session.input_transcript.delta") {
@@ -1738,9 +1811,9 @@ void OpenaiProtocol::HandleLiveServerEvent(const char* data, size_t len)
     } else if (type == "response.done") {
         cJSON* response = cJSON_GetObjectItem(root, "response");
         cJSON* status   = response ? cJSON_GetObjectItem(response, "status") : nullptr;
-        if (cJSON_IsString(status) && strcmp(status->valuestring, "failed") == 0) {
+        if (cJSON_IsString(status) && strcmp(status->valuestring, "completed") != 0) {
             std::lock_guard<std::mutex> lock(live_mutex_);
-            g_live_error = "Live response failed";
+            g_live_error = "Live response did not complete";
         }
         xEventGroupSetBits(worker_events_, kEventLiveResponseDone);
     } else if (type == "session.closed") {
@@ -1787,6 +1860,7 @@ bool OpenaiProtocol::StreamUtteranceOverLiveWs(const std::vector<int16_t>& pcm, 
         if (abort_requested_.load()) return false;
         Application::GetInstance().GetAudioService().ResetDecoder();
         live_speaking_          = false;
+        live_playback_failed_   = false;
         live_output_started_    = false;
         live_delegation_active_ = false;
         live_turn_active_      = true;
@@ -1799,7 +1873,7 @@ bool OpenaiProtocol::StreamUtteranceOverLiveWs(const std::vector<int16_t>& pcm, 
         const auto prefix = openai_prompt::time_prefix();
         if (is_rt) {
             // Per-response instructions replace the Realtime session instructions.
-            const auto instructions = prefix + live_instructions_;
+            const auto instructions = prefix + live_instructions_ + live_context_;
             return send_prompt_event(*live_ws_, openai_prompt::realtime_response(instructions));
         }
         // Live response.create has no overrides. Update the delegated prompt first.
@@ -1884,6 +1958,7 @@ bool OpenaiProtocol::StreamUtteranceOverLiveWs(const std::vector<int16_t>& pcm, 
     pcm24.shrink_to_fit();
 
     bool tools_executed = false;
+    bool response_complete = false;
     for (int round = 0; round <= kMaxToolRounds; ++round) {
         int waited_ms = 0;
         bool done     = false;
@@ -1937,7 +2012,7 @@ bool OpenaiProtocol::StreamUtteranceOverLiveWs(const std::vector<int16_t>& pcm, 
             g_live_error.clear();
         }
 
-        if (!done || !live_ws_ || !live_ws_->IsConnected() || !live_error.empty()) {
+        if (!done || !live_ws_ || !live_ws_->IsConnected() || !live_session_ready_.load() || !live_error.empty()) {
             if (!live_speaking_.load() && !tools_executed) {
                 live_turn_active_ = false;
                 out_error = !live_error.empty() ? live_error : (!done ? "Live response timeout" : "Live disconnected");
@@ -1947,6 +2022,7 @@ bool OpenaiProtocol::StreamUtteranceOverLiveWs(const std::vector<int16_t>& pcm, 
         }
 
         if (calls.empty() || round == kMaxToolRounds) {
+            response_complete = calls.empty();
             break;
         }
 
@@ -2011,6 +2087,7 @@ bool OpenaiProtocol::StreamUtteranceOverLiveWs(const std::vector<int16_t>& pcm, 
         }
     }
 
+    bool delivered = false;
     if (!abort_requested_.load() && live_speaking_.load()) {
         // Stop accepting further WebSocket audio deltas for this turn and flush any remaining coalesced PCM samples
         live_turn_active_ = false;
@@ -2020,8 +2097,9 @@ bool OpenaiProtocol::StreamUtteranceOverLiveWs(const std::vector<int16_t>& pcm, 
             tail_pcm.swap(live_pcm_accum_);
         }
         auto& audio_svc = Application::GetInstance().GetAudioService();
-        if (!tail_pcm.empty()) {
-            audio_svc.PushPcmToPlaybackQueue(std::move(tail_pcm), kLiveSampleRate, true, &abort_requested_);
+        if (!tail_pcm.empty() &&
+            !audio_svc.PushPcmToPlaybackQueue(std::move(tail_pcm), kLiveSampleRate, true, &abort_requested_)) {
+            live_playback_failed_ = true;
         }
         if (!discard_response_.load()) {
             audio_svc.NotifyStreamComplete();
@@ -2031,7 +2109,8 @@ bool OpenaiProtocol::StreamUtteranceOverLiveWs(const std::vector<int16_t>& pcm, 
             vTaskDelay(pdMS_TO_TICKS(50));
             wait_ms += 50;
         }
-    } else if (!assistant_text.empty() && !abort_requested_.load()) {
+        delivered = response_complete && !live_playback_failed_.load() && audio_svc.PlaybackSucceeded();
+    } else if (response_complete && !assistant_text.empty() && !abort_requested_.load()) {
         // Text-only Live reply: speak it with the HTTP TTS endpoint
         std::string emotion;
         parse_emotion_prefix(assistant_text, emotion);
@@ -2047,13 +2126,14 @@ bool OpenaiProtocol::StreamUtteranceOverLiveWs(const std::vector<int16_t>& pcm, 
         EmitTtsState("sentence_start", assistant_text.c_str());
         wait_for_main_loop_drain();
         std::string tts_error;
-        StreamTtsAudio(hal_openai::get_config(), assistant_text, tts_error);
+        const bool streamed = assistant_text.find_first_not_of(" \t\r\n") != std::string::npos &&
+                              StreamTtsAudio(hal_openai::get_config(), assistant_text, tts_error);
         int wait_ms = 0;
         while (!abort_requested_.load() && !audio_svc.IsPlaybackIdle() && wait_ms < 30000) {
             vTaskDelay(pdMS_TO_TICKS(50));
             wait_ms += 50;
         }
-        live_speaking_ = true;
+        delivered = streamed && audio_svc.PlaybackSucceeded();
     } else if (!abort_requested_.load() && channel_opened_.load()) {
         // Nothing spoken (e.g. tool-only turn): pass through Speaking so the device re-enters Listening
         hal_openai::set_thinking_led_active(false);
@@ -2063,10 +2143,14 @@ bool OpenaiProtocol::StreamUtteranceOverLiveWs(const std::vector<int16_t>& pcm, 
     live_speaking_    = false;
     EmitTtsState("stop");
 
-    if (!abort_requested_.load() && (!user_text.empty() || !assistant_text.empty())) {
+    if (!delivered || abort_requested_.load()) {
+        // A provider can retain the complete response even if the speaker failed.
+        // Seed the next socket from delivered history without replaying tools.
+        CloseLiveWebSocket();
+    } else if (!user_text.empty() || !assistant_text.empty()) {
         conversation_.Add(user_text.empty() ? std::string("(voice)") : user_text,
                           assistant_text.empty() ? std::string("(spoke)") : assistant_text);
-        conversation_.Touch(esp_timer_get_time());
+        TouchConversation();
         // Live reports no usage here, so this is the estimate for the messages alone.
         hal_openai::set_conversation_stats(conversation_.turns(), static_cast<int>(conversation_.bytes() / 4));
         CompactHistory(hal_openai::get_config());
@@ -2128,6 +2212,12 @@ cJSON* OpenaiProtocol::BuildMcpToolsForOpenai(bool flat_realtime_format)
     return openai_tools;
 }
 
+void OpenaiProtocol::CancelPendingToolLocked()
+{
+    if (auto tool = pending_tool_.lock()) tool->Cancel();
+    pending_tool_.reset();
+}
+
 std::string OpenaiProtocol::ExecuteLocalMcpTool(const std::string& mcp_tool_name, const std::string& args_str)
 {
     if (mcp_tool_name == openai_web_search::kMcpName) {
@@ -2146,7 +2236,8 @@ std::string OpenaiProtocol::ExecuteLocalMcpTool(const std::string& mcp_tool_name
         return ExplainCameraPhotoWithOpenai(question);
     }
 
-    struct CallResult {
+    struct CallResult : openai_tool::Dispatch {
+        CallResult() : Dispatch(esp_timer_get_time()) {}
         std::mutex mutex;
         std::string output;
         SemaphoreHandle_t done = xSemaphoreCreateBinary();
@@ -2156,6 +2247,12 @@ std::string OpenaiProtocol::ExecuteLocalMcpTool(const std::string& mcp_tool_name
         }
     };
     auto result = std::make_shared<CallResult>();
+    if (!result->done) return R"({"error":"Tool unavailable. The action was not submitted."})";
+    {
+        std::lock_guard<std::mutex> lock(audio_mutex_);
+        if (abort_requested_.load()) return R"({"error":"Tool call cancelled."})";
+        pending_tool_ = result;
+    }
 
     cJSON* rpc = cJSON_CreateObject();
     cJSON_AddStringToObject(rpc, "jsonrpc", "2.0");
@@ -2172,16 +2269,20 @@ std::string OpenaiProtocol::ExecuteLocalMcpTool(const std::string& mcp_tool_name
             std::lock_guard<std::mutex> lock(result->mutex);
             result->output = reply;
         }
-        if (result->done) xSemaphoreGive(result->done);
-    });
+        xSemaphoreGive(result->done);
+    }, [result]() { return result->TryStart(esp_timer_get_time()); });
     cJSON_Delete(rpc);
 
-    if (result->done) {
-        xSemaphoreTake(result->done, pdMS_TO_TICKS(5000));
+    while (!abort_requested_.load() && !result->Expired(esp_timer_get_time())) {
+        if (xSemaphoreTake(result->done, std::max<TickType_t>(1, pdMS_TO_TICKS(20))) == pdTRUE) break;
     }
+    // A timed-out call may still be in the main queue. A call that already
+    // started may complete later, so never infer success or retry it here.
+    result->Cancel();
+    if (abort_requested_.load()) return R"({"error":"Tool call cancelled."})";
 
     std::lock_guard<std::mutex> lock(result->mutex);
-    return result->output.empty() ? std::string(R"({"ok":true})") : result->output;
+    return openai_tool::ResultOrError(std::move(result->output));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2278,7 +2379,7 @@ bool OpenaiProtocol::TranscribeWav(const std::vector<int16_t>& pcm, std::string&
             vTaskDelay(pdMS_TO_TICKS(200));
         }
 
-        auto* client = create_https_post(url, out_error, std::max(1, time_left_ms()));
+        auto* client = create_https_post(url, out_error, std::max(1, time_left_ms()), true);
         if (!client) continue;
         // Validate the configured endpoint as usual, then add the fixed wake
         // query to that same destination before attaching credentials.
@@ -2294,24 +2395,18 @@ bool OpenaiProtocol::TranscribeWav(const std::vector<int16_t>& pcm, std::string&
 
         wake_leds::RemoteCheck checking(wake_candidate ? wake_candidate->deadline_us : 0);
         report(Outcome::Connecting);
-        esp_err_t err = esp_http_client_open(client, total_len);
+        esp_err_t err = openai_http::open(client, total_len, time_left_ms(), cancelled);
         if (err != ESP_OK) {
             out_error = std::string("STT connect failed: ") + esp_err_to_name(err);
-            esp_http_client_cleanup(client);
+            if (client) esp_http_client_cleanup(client);
             continue;
         }
 
         report(Outcome::Connected);
+        esp_http_client_set_timeout_ms(client, kHttpReadPollMs);
         auto write_all = [&](const char* data, size_t len) -> bool {
-            size_t sent = 0;
-            while (sent < len && !cancelled() && time_left_ms() > 0) {
-                size_t chunk = std::min<size_t>(4096, len - sent);
-                if (wake_candidate) esp_http_client_set_timeout_ms(client, std::max(1, time_left_ms()));
-                int w        = esp_http_client_write(client, data + sent, chunk);
-                if (w <= 0) return false;
-                sent += w;
-            }
-            return sent == len;
+            return openai_http::write_all(client, data, len, cancelled, kHttpTimeoutMs,
+                                          wake_candidate ? wake_candidate->deadline_us : INT64_MAX);
         };
 
         bool write_ok = write_all(part_header.data(), part_header.size()) &&
@@ -2328,7 +2423,6 @@ bool OpenaiProtocol::TranscribeWav(const std::vector<int16_t>& pcm, std::string&
         }
 
         report(Outcome::Uploaded);
-        esp_http_client_set_timeout_ms(client, kHttpReadPollMs);
         const int64_t hdr_ret = read_until_ready(cancelled, time_left_ms(),
                                                  [&]() { return esp_http_client_fetch_headers(client); });
         status          = esp_http_client_get_status_code(client);
@@ -2507,33 +2601,38 @@ std::string OpenaiProtocol::ExplainCameraPhotoWithOpenai(const std::string& ques
     return description;
 }
 
-bool OpenaiProtocol::RunChatCompletionWithTools(const OpenaiConfig_t& cfg, const std::string& user_text,
-                                                std::string& out_reply, std::string& out_emotion, std::string& out_error)
+bool OpenaiProtocol::RunChatCompletion(const OpenaiConfig_t& cfg, const std::string& user_text,
+                                       const std::vector<tools::ReminderInfo_t>& timers,
+                                       ChatReply& reply, std::string& out_error)
 {
+    const bool announcement = !timers.empty();
     const std::string model = http_chat_model(cfg);
 
-    std::string instructions;
-    if (!build_system_prompt(cfg, false, instructions, out_error)) return false;
-    cJSON* openai_tools = BuildMcpToolsForOpenai(false);
+    auto input = std::make_unique<ChatReply::SummaryInput>();
+    if (!build_system_prompt(cfg, false, input->instructions, out_error)) return false;
+    if (!announcement) input->tools.reset(BuildMcpToolsForOpenai(false));
+    cJSON* openai_tools = input->tools.get();
 
     // One key per robot, because new conversations still share the system prompt and tools.
     const std::string cache_key = Board::GetInstance().GetUuid();
     // Prompt caching reuses an unchanged prefix, so the order is: system prompt, history, this
     // turn. The clock changes on every request, so it goes last and is never stored.
-    ApplyCompaction();
     LoadRecaps();
-    cJSON* messages = cJSON_CreateArray();
-    cJSON_AddItemToArray(messages, openai_prompt::system_message(instructions));
+    input->messages.reset(cJSON_CreateArray());
+    cJSON* messages = input->messages.get();
+    cJSON_AddItemToArray(messages, openai_prompt::system_message(input->instructions));
     AppendHistory(messages);
 
-    cJSON* usr = cJSON_CreateObject();
-    cJSON_AddStringToObject(usr, "role", "user");
-    cJSON_AddStringToObject(usr, "content", user_text.c_str());
-    cJSON_AddItemToArray(messages, usr);
+    if (announcement) {
+        cJSON_AddItemToArray(messages, openai_prompt::timer_event(timers));
+    } else {
+        cJSON* usr = cJSON_CreateObject();
+        cJSON_AddStringToObject(usr, "role", "user");
+        cJSON_AddStringToObject(usr, "content", user_text.c_str());
+        cJSON_AddItemToArray(messages, usr);
+    }
 
-    std::string final_content;
-    std::string clock;
-    int total_tokens = 0;
+    auto& clock = input->clock;
 
     // Leave one final request to summarize tool results instead of claiming "Done!" at the limit.
     for (int round = 0; round <= kMaxToolRounds && !abort_requested_.load(); ++round) {
@@ -2543,9 +2642,9 @@ bool OpenaiProtocol::RunChatCompletionWithTools(const OpenaiConfig_t& cfg, const
         cJSON* req = cJSON_CreateObject();
         cJSON_AddStringToObject(req, "model", model.c_str());
         cJSON_AddStringToObject(req, "prompt_cache_key", cache_key.c_str());
-        cJSON_AddNumberToObject(req, "max_completion_tokens", is_reasoning_chat_model(model) ? 1024 : 280);
+        cJSON_AddNumberToObject(req, "max_completion_tokens", (announcement || is_reasoning_chat_model(model)) ? 1024 : 280);
         cJSON_AddItemReferenceToObject(req, "messages", messages);
-        if (cJSON_GetArraySize(openai_tools) > 0) {
+        if (openai_tools && cJSON_GetArraySize(openai_tools) > 0) {
             cJSON_AddItemReferenceToObject(req, "tools", openai_tools);
             cJSON_AddStringToObject(req, "tool_choice", round == kMaxToolRounds ? "none" : "auto");
         }
@@ -2558,16 +2657,12 @@ bool OpenaiProtocol::RunChatCompletionWithTools(const OpenaiConfig_t& cfg, const
         int http_status = 0;
         if (!perform_http_json_post(cfg.baseUrl + "/chat/completions", cfg.apiKey, req_body, resp_body, http_status,
                                     out_error, abort_requested_, kHttpTimeoutMs, cache_key)) {
-            cJSON_Delete(messages);
-            cJSON_Delete(openai_tools);
             return false;
         }
 
-        cJSON* resp = cJSON_Parse(resp_body.c_str());
+        cJSON* resp = cJSON_ParseWithLengthOpts(resp_body.c_str(), resp_body.size() + 1, nullptr, true);
         if (!resp) {
             out_error = "Invalid JSON from chat/completions";
-            cJSON_Delete(messages);
-            cJSON_Delete(openai_tools);
             return false;
         }
 
@@ -2575,8 +2670,8 @@ bool OpenaiProtocol::RunChatCompletionWithTools(const OpenaiConfig_t& cfg, const
         cJSON* total  = cJSON_GetObjectItem(usage, "total_tokens");
         cJSON* cached = cJSON_GetObjectItem(cJSON_GetObjectItem(usage, "prompt_tokens_details"), "cached_tokens");
         if (cJSON_IsNumber(total)) {
-            total_tokens = total->valueint;
-            ESP_LOGI(TAG, "Chat tokens: %d total, %d cached", total_tokens,
+            reply.total_tokens = total->valueint;
+            ESP_LOGI(TAG, "Chat tokens: %d total, %d cached", reply.total_tokens,
                      cJSON_IsNumber(cached) ? cached->valueint : 0);
         }
 
@@ -2584,13 +2679,19 @@ bool OpenaiProtocol::RunChatCompletionWithTools(const OpenaiConfig_t& cfg, const
         cJSON* choice0    = cJSON_IsArray(choices) ? cJSON_GetArrayItem(choices, 0) : nullptr;
         cJSON* message    = choice0 ? cJSON_GetObjectItem(choice0, "message") : nullptr;
         cJSON* tool_calls = message ? cJSON_GetObjectItem(message, "tool_calls") : nullptr;
-        cJSON* content    = message ? cJSON_GetObjectItem(message, "content") : nullptr;
-
-        if (!cJSON_IsArray(tool_calls) || cJSON_GetArraySize(tool_calls) == 0) {
+        // Even a provider returning unsolicited tool calls cannot run them for a timer.
+        if (announcement || !cJSON_IsArray(tool_calls) || cJSON_GetArraySize(tool_calls) == 0) {
             // Text alongside intermediate tool calls is not part of the spoken answer.
-            if (cJSON_IsString(content) && content->valuestring) final_content = content->valuestring;
+            const auto* finish = cJSON_GetObjectItem(choice0, "finish_reason");
+            reply.truncated = cJSON_IsString(finish) && !strcmp(finish->valuestring, "length");
+            reply.tagged_text = openai_conversation::final_answer(choice0);
             cJSON_Delete(resp);
             break;
+        }
+        if (round == kMaxToolRounds) {
+            cJSON_Delete(resp);
+            out_error = "No final answer after tool calls";
+            return false;
         }
 
         cJSON_AddItemToArray(messages, cJSON_Duplicate(message, true));
@@ -2622,33 +2723,23 @@ bool OpenaiProtocol::RunChatCompletionWithTools(const OpenaiConfig_t& cfg, const
         cJSON_Delete(resp);
     }
 
-    if (abort_requested_.load()) {
-        cJSON_Delete(messages);
-        cJSON_Delete(openai_tools);
+    if (abort_requested_.load()) return false;
+    reply.text = reply.tagged_text;
+    parse_emotion_prefix(reply.text, reply.emotion);
+    if (reply.text.find_first_not_of(" \t\r\n") == std::string::npos) {
+        out_error = announcement ? "No timer announcement received" : "No spoken answer received";
         return false;
     }
-    if (final_content.empty()) {
-        final_content = "[happy] Done!";
-    }
-
-    // Keep the reply as the model wrote it, so later turns still show it using emotion tags.
-    conversation_.Add(user_text, final_content);
-    hal_openai::set_conversation_stats(
-        conversation_.turns(), total_tokens > 0 ? total_tokens : static_cast<int>(conversation_.bytes() / 4));
-    if (conversation_.NeedsCompaction(total_tokens)) {
-        // The request just made, plus its reply and the ask, so the summary reads from the cache.
+    if (!announcement && !compaction_ &&
+        conversation_.WillNeedCompaction(reply.total_tokens, user_text, reply.tagged_text)) {
+        // Stage the original request for cache reuse. Only ProcessTurn can commit it after playback.
         if (!clock.empty()) cJSON_AddItemToArray(messages, openai_prompt::system_message(clock));
-        cJSON* reply = cJSON_CreateObject();
-        cJSON_AddStringToObject(reply, "role", "assistant");
-        cJSON_AddStringToObject(reply, "content", final_content.c_str());
-        cJSON_AddItemToArray(messages, reply);
-        StartCompaction(cfg, messages, openai_tools);
+        cJSON* assistant = cJSON_CreateObject();
+        cJSON_AddStringToObject(assistant, "role", "assistant");
+        cJSON_AddStringToObject(assistant, "content", reply.tagged_text.c_str());
+        cJSON_AddItemToArray(messages, assistant);
+        reply.summary = std::move(input);
     }
-    cJSON_Delete(messages);
-    cJSON_Delete(openai_tools);
-
-    parse_emotion_prefix(final_content, out_emotion);
-    out_reply = final_content.empty() ? "Done!" : final_content;
     return true;
 }
 
@@ -2679,6 +2770,7 @@ std::shared_ptr<SummaryJob> OpenaiProtocol::StartSummary(const OpenaiConfig_t& c
     job->api_key   = cfg.apiKey;
     job->body      = json_to_string(req);
     job->cache_key = cache_key;
+    job->ids       = hal_openai::conversations().Current(esp_timer_get_time());
     cJSON_Delete(req);
 
     if (!queue_summary(job)) {
@@ -2712,18 +2804,32 @@ void OpenaiProtocol::AppendHistory(cJSON* messages) const
 // A quiet conversation is written up and forgotten, so the next message starts a new one.
 void OpenaiProtocol::EndConversationIfIdle()
 {
-    if (conversation_.empty()) return;
+    auto& ids = hal_openai::conversations();
+    // An ID can be open with no history, after a wake check or a turn that failed.
+    if (conversation_.empty() && !ids.Open()) return;
     // Read here too, so a change in the admin portal applies to a conversation that is waiting.
     const auto cfg = hal_openai::get_config();
     conversation_.SetLimits(openai_conversation::limits(cfg.compactTokens, cfg.idleMinutes));
-    if (!conversation_.Expired(esp_timer_get_time())) return;
+    const auto now        = esp_timer_get_time();
+    const int64_t idle_us = static_cast<int64_t>(conversation_.limits().idle_minutes) * 60 * 1000000;
+    if (conversation_.empty() ? !ids.Idle(now, idle_us) : !conversation_.Expired(now)) return;
     ESP_LOGI(TAG, "Quiet for %d minutes; ending the conversation", conversation_.limits().idle_minutes);
-    ApplyCompaction();  // A finished summary makes the recap request smaller.
-    CancelCompaction();
-    StartRecap(cfg);
-    conversation_.Clear();
+    if (!conversation_.empty()) {
+        ApplyCompaction(true);  // A finished summary makes the recap request smaller.
+        CancelCompaction();
+        StartRecap(cfg);
+        conversation_.Clear();
+        hal_openai::set_conversation_stats(0, 0);
+    }
     CloseLiveWebSocket();
-    hal_openai::set_conversation_stats(0, 0);
+    ids.End();
+}
+
+void OpenaiProtocol::TouchConversation()
+{
+    const auto now = esp_timer_get_time();
+    conversation_.Touch(now);
+    hal_openai::conversations().Touch(now);
 }
 
 void OpenaiProtocol::StartRecap(const OpenaiConfig_t& cfg)
@@ -2806,11 +2912,17 @@ void OpenaiProtocol::CompactHistory(const OpenaiConfig_t& cfg)
     cJSON_Delete(tools);
 }
 
-void OpenaiProtocol::ApplyCompaction()
+void OpenaiProtocol::ApplyCompaction(bool ending)
 {
     if (!compaction_ || !compaction_->done.load()) return;
     if (conversation_.Compact(compaction_->mark, compaction_->summary)) {
         ESP_LOGI(TAG, "Conversation replaced by its summary");
+        // What follows is a new conversation that names this one. Not when it is ending anyway,
+        // because its recap still belongs to it.
+        if (!ending) {
+            hal_openai::conversations().Continue();
+            CloseLiveWebSocket();  // Its handshake carried the old ID.
+        }
     }
     compaction_.reset();
 }
@@ -2832,7 +2944,7 @@ bool OpenaiProtocol::StreamTtsAudio(const OpenaiConfig_t& cfg, const std::string
         out_error = "Failed to prepare TTS request";
         return false;
     }
-    auto* client = create_https_post(request.url, out_error, kHttpTimeoutMs, 8192, 1024);
+    auto* client = create_https_post(request.url, out_error, kHttpTimeoutMs, true, 8192, 1024);
     if (!client) return false;
 
     if (request.use_api_key) {
@@ -2842,23 +2954,22 @@ bool OpenaiProtocol::StreamTtsAudio(const OpenaiConfig_t& cfg, const std::string
     esp_http_client_set_header(client, "Content-Type", "application/json");
     esp_http_client_set_header(client, "Accept", "application/octet-stream");
 
-    esp_err_t err = esp_http_client_open(client, request.body.size());
+    const auto cancelled = [this]() { return abort_requested_.load(); };
+    esp_err_t err = openai_http::open(client, request.body.size(), kHttpTimeoutMs, cancelled);
     if (err != ESP_OK) {
         out_error = std::string("TTS connect failed: ") + esp_err_to_name(err);
-        esp_http_client_cleanup(client);
+        if (client) esp_http_client_cleanup(client);
         return false;
     }
 
-    if (abort_requested_ ||
-        esp_http_client_write(client, request.body.data(), request.body.size()) != static_cast<int>(request.body.size())) {
+    esp_http_client_set_timeout_ms(client, kHttpReadPollMs);
+    if (!openai_http::write_all(client, request.body.data(), request.body.size(), cancelled, kHttpTimeoutMs)) {
         out_error = "TTS request write failed";
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
         return false;
     }
 
-    esp_http_client_set_timeout_ms(client, kHttpReadPollMs);
-    const auto cancelled = [this]() { return abort_requested_.load(); };
     if (read_until_ready(cancelled, kHttpTimeoutMs, [&]() { return esp_http_client_fetch_headers(client); }) < 0) {
         out_error = "TTS response headers unavailable";
         esp_http_client_close(client);
@@ -2900,8 +3011,11 @@ bool OpenaiProtocol::StreamTtsAudio(const OpenaiConfig_t& cfg, const std::string
     ESP_LOGI(TAG, "Speech stream received: %u bytes, %u chunks",
              static_cast<unsigned>(total_bytes), static_cast<unsigned>(pcm_chunks));
 
+    const bool framed = esp_http_client_is_chunked_response(client) || esp_http_client_get_content_length(client) >= 0;
+    const bool complete = !framed || esp_http_client_is_complete_data_received(client);
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
     if (success && !pcm_chunks) out_error = "TTS returned no audio";
-    return success && pcm_chunks && !abort_requested_;
+    else if (success && !complete) out_error = "Incomplete TTS response";
+    return success && complete && pcm_chunks && !abort_requested_;
 }

@@ -174,7 +174,6 @@ static void _stackchan_update_task(void* param)
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(20));
 
-        tools::update_reminders();
         const auto now = GetHAL().millis();
         if (now - last_diagnostic_check >= 1000) {
             last_diagnostic_check = now;
@@ -224,18 +223,6 @@ void Hal::startXiaozhi()
     auto& motion = GetStackChan().motion();
     motion.setAutoAngleSyncEnabled(true);
     motion.setAutoTorqueReleaseEnabled(true);
-
-    // Setup reminder handler
-    tools::on_reminder_triggered().clear();
-    tools::on_reminder_triggered().connect([](int id, std::string_view msg) {
-        mclog::tagInfo(_tag, "reminder triggered: id: {}, msg: {}", id, msg);
-        {
-            LvglLockGuard lock;
-            auto& avatar = GetStackChan().avatar();
-            avatar.addDecorator(std::make_unique<view::ReminderView>(lv_screen_active(), msg));
-        }
-        hal_bridge::app_play_sound(OGG_NEW_NOTIFICATION);
-    });
 
     // Start stackchan update task
     xTaskCreatePinnedToCore(_stackchan_update_task, "stackchan", 4096, NULL, 3, NULL, 1);

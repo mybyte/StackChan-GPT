@@ -31,6 +31,7 @@ bool pump_pcm(size_t frame_samples, Read read, Push push)
         int n = read(reinterpret_cast<char*>(pcm.data()) + used, frame_bytes - used);
         if (n < 0) return false;
         if (n == 0) {
+            if (used % sizeof(int16_t)) return false;  // Truncated PCM16 sample.
             pcm.resize(used / sizeof(int16_t));
             return pcm.empty() || push(std::move(pcm));
         }

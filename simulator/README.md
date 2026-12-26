@@ -82,6 +82,21 @@ npm run package
 
 `npm run package` erzeugt einen Anwendungsordner in `dist/`. Standardmäßig wird für das aktuelle Betriebssystem und die aktuelle Prozessorarchitektur gebaut. Für andere Architekturen sind z. B. `npm run package -- darwin arm64` und `npm run package -- darwin x64` möglich. macOS-Pakete auf einem Dateisystem mit Unterstützung für symbolische Links erstellen. Für eine Veröffentlichung sind Signierung und Notarisierung separat vorzusehen.
 
+### Timer im Emulator testen
+
+Der Timertest läuft mit einer eigenen Firmware und einer frischen virtuellen SD-Karte. Er bedient den Kopfsensor, speist synthetischen Ton ins Mikrofon ein und prüft am virtuellen Verstärker, welche Antworten tatsächlich abgespielt wurden. Lokale HTTPS-Dienste übernehmen Transkription, Chat und Sprachausgabe. Der Test benötigt keinen Zugang zu einem KI-Dienst.
+
+Für den Test ein kurzlebiges TLS-Zertifikat für `main-fixture.invalid` und `wake-fixture.invalid` verwenden. `server.crt` und `server.key` gehören in ein temporäres Verzeichnis außerhalb des Projekts. Für den separaten Simulator-Build in einer eigenen SDK-Konfiguration `CONFIG_MBEDTLS_CUSTOM_CERTIFICATE_BUNDLE=y` setzen und mit `CONFIG_MBEDTLS_CUSTOM_CERTIFICATE_BUNDLE_PATH` auf das öffentliche CA-Zertifikat verweisen. Dieses Testabbild ausschließlich im Emulator verwenden.
+
+Im Projektverzeichnis unter PowerShell mit den passenden Pfaden ausführen.
+
+```powershell
+.\stackchan.cmd build-app --target bender-timer-sim --docker --sim-image --sdkconfig C:/testfixture/simconfig
+.\stackchan.cmd sim smoke --prepared --activation --timers --activation-tls-fixture C:/testfixture --firmware Pfad/zum/simulator.bin --sd-pack firmware/avatars/bender.sca
+```
+
+Der Test schaltet das virtuelle Gerät mit laufenden Timern aus und prüft die verschlüsselte Datei auf der SD-Karte. Nach dem Neustart erwartet er eine gemeinsame Ansage der verpassten Timer. Weitere Prüfungen betreffen den Start aus dem Ruhezustand, einen vorübergehenden HTTP-Fehler, Unterbrechungen beim Sprechen und Zuhören sowie zwei kurz aufeinanderfolgende Ansagen. Das Ergebnis steht in `test-output/run-…/result.json`.
+
 ## Komponenten
 
 - [ESP-EMU 1.6.0](https://github.com/espressif/esp-emulator/releases/tag/v1.6.0) liefert den Chip-Emulator, die I²S-Module und die Schnittstellen für virtuelle Geräte.

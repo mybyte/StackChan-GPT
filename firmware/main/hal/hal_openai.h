@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #pragma once
+#include "openai_identity.h"
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -34,6 +35,13 @@ std::string get_wake_word();
 void set_wake_word(std::string_view wake_word);
 bool has_api_key();
 std::string mask_api_key(std::string_view key);
+
+// The conversation reported to the gateway. The assistant's worker ends and continues it.
+openai_identity::Conversations& conversations();
+// X-Client-Id (this robot), X-Conversation-Id and, after a summary, X-Predecessor-Conversation-Id.
+// Every gateway request carries them.
+openai_identity::Headers identity_headers();  // For the open conversation.
+openai_identity::Headers identity_headers(const openai_identity::Ids& ids);
 
 void apply_boot_defaults();
 

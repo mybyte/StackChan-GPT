@@ -241,12 +241,13 @@ void Hal::xiaozhi_mcp_init()
 
     mclog::tagInfo(_tag, "add robot.create_reminder tool");
     mcp_server.AddTool("self.robot.create_reminder",
-                       "Create a reminder. Duration is in seconds. Message is what to say when time is up. Set repeat "
-                       "to true to repeat the reminder.",
+                       "Start a timer or reminder in seconds. Give it a short, descriptive message in the user's "
+                       "language. When it expires you will be asked to announce it. Set repeat to true for an "
+                       "automatically repeating timer.",
                        PropertyList({Property("duration_seconds", kPropertyTypeInteger, 60, 1, 86400),
                                      Property("message", kPropertyTypeString, std::string("Time's up!")),
                                      Property("repeat", kPropertyTypeBoolean, false)}),
-                       [this](const PropertyList& properties) -> ReturnValue {
+                       [](const PropertyList& properties) -> ToolResult {
                            int duration_seconds = properties["duration_seconds"].value<int>();
                            std::string message  = properties["message"].value<std::string>();
                            bool repeat          = properties["repeat"].value<bool>();
@@ -256,11 +257,8 @@ void Hal::xiaozhi_mcp_init()
                                message = "Time's up!";
                            }
 
-                           mclog::tagInfo(_tag, "create_reminder: duration={}s, message={}, repeat={}",
-                                          duration_seconds, message, repeat);
-
                            int id = tools::create_reminder(duration_seconds * 1000, message, repeat);
-
+                           if (id < 0) return std::unexpected("Timer list full or label too long. Timer was not set.");
                            return id;
                        });
 
@@ -268,20 +266,7 @@ void Hal::xiaozhi_mcp_init()
     mcp_server.AddTool("self.robot.get_reminders", "Get list of active reminders.", std::vector<Property>{},
                        [this](const PropertyList& properties) -> ReturnValue {
                            mclog::tagInfo(_tag, "get_reminders");
-                           auto reminders          = tools::get_active_reminders();
-                           std::string result_json = "[";
-                           for (size_t i = 0; i < reminders.size(); ++i) {
-                               const auto& r = reminders[i];
-                               result_json +=
-                                   fmt::format(R"({{"id": {}, "duration_ms": {}, "message": "{}", "repeat": {}}})",
-                                               r.id, r.durationMs, r.message, r.repeat ? "true" : "false");
-                               if (i < reminders.size() - 1) {
-                                   result_json += ", ";
-                               }
-                           }
-                           result_json += "]";
-                           mclog::tagInfo(_tag, "get_reminders result: {}", result_json);
-                           return result_json;
+                           return openai_prompt::reminders_json(tools::get_active_reminders());
                        });
 
     mclog::tagInfo(_tag, "add robot.stop_reminder tool");

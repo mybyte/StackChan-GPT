@@ -5,7 +5,7 @@ const {randomBytes} = require('node:crypto');
 const {setTimeout: delay} = require('node:timers/promises');
 
 module.exports = async function activationSmoke({
-  password, click, wait, status, mark, inPortal, portal, run, transcriptionFixture, automatic
+  password, click, wait, status, mark, inPortal, portal, run, transcriptionFixture, automatic, timers, gateway, snap
 }) {
   const activation = '/api/activation';
   const provider = activation + '/provider';
@@ -71,6 +71,16 @@ module.exports = async function activationSmoke({
 
   await signIn();
   if (main) await success('/api/config', {baseUrl:main.url, apiKey:main.key, sttModel:main.model, chatModel:'gpt-4o-mini'});
+  if (timers) {
+    portal()?.close();
+    return require('./timer-smoke.cjs').test({ main, click, wait, status, mark, run, snap });
+  }
+  if (gateway) {
+    return require(transcriptionFixture.driver || './gateway-smoke.cjs').test({
+      fixture:transcriptionFixture, click, wait, status, mark, run, snap, inPortal, portal,
+      success, finishedAttempt, powerCycle
+    });
+  }
   if (automatic) {
     assert.ok(wake && main);
     const tuning = await success(activation);

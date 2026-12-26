@@ -63,7 +63,17 @@ async function loadSmokeAssets() {
     customSmoke.activationPassword = config.password;
     const tlsFixture = smokeOption('--smoke-activation-tls');
     if (tlsFixture) {
-      customSmoke.transcriptionFixture = await require('./scripts/transcription-fixture.cjs')(tlsFixture);
+      customSmoke.timers = process.argv.includes('--smoke-timers');
+      customSmoke.gateway = process.argv.includes('--smoke-gateway');
+      // These two are single --name=value tokens: Electron on Windows will not start with
+      // further arguments after a bare URL.
+      const joined = name => process.argv.find(a => a.startsWith(name + '='))?.slice(name.length + 1);
+      const gatewayUrl = joined('--smoke-gateway-url');
+      customSmoke.transcriptionFixture = gatewayUrl
+        ? await require('./scripts/gateway-live-fixture.cjs')(tlsFixture, gatewayUrl,
+          joined('--smoke-gateway-key-file'))
+        : customSmoke.gateway ? await require('./scripts/gateway-fixture.cjs')(tlsFixture)
+        : await require('./scripts/transcription-fixture.cjs')(tlsFixture, customSmoke.timers);
       const clip = smokeOption('--smoke-activation-wake-clip');
       if (clip) {
         const wav = await selectedFile(clip, '.wav', 12 * 1024 * 1024);
@@ -152,6 +162,7 @@ function configurePermissions() {
     const connection = bridge = portalBridge(port);
     const closeNetwork = serveGuest(port, {
       local:local === true, isolated:Boolean(customSmoke), testPorts:customSmoke?.transcriptionFixture?.ports,
+      now:customSmoke?.timers ? customSmoke.transcriptionFixture.main.timer.now : undefined,
     });
     disconnect = () => {
       connection.close();

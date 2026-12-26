@@ -133,10 +133,10 @@ def state(sources, extra):
     return fingerprint.hexdigest()
 
 
-def local_inputs(sdkconfig=None, wake_model=None):
+def local_inputs(sdkconfig=None, wake_model=None, *, allow_overlay=True):
     overlay = FIRMWARE / "sdkconfig.defaults.local"
     result = {
-        "overlay": input_file(overlay) if overlay.is_file() else None,
+        "overlay": input_file(overlay) if allow_overlay and overlay.is_file() else None,
         "sdkconfig": input_file(sdkconfig) if sdkconfig else None,
         "wake_model": input_file(wake_model) if wake_model else None,
     }
@@ -317,14 +317,18 @@ def collect(build, destination, simulator_image, docker=None):
     return images, identity, merged
 
 
-def build_app(args):
+def build_app(args, *, emulator_image=None):
+    if emulator_image is not None and not args.sim_image:
+        raise CommandError("An isolated emulator build requires a merged simulator image.")
     if not TARGET_NAME.fullmatch(args.target):
         raise CommandError("Use a short lowercase target name such as bender.")
     if args.preflight:
         public = [{**item, "changes": [{"path": entry["path"], "status": entry["status"]}
                                       for entry in item.get("changes", [])]} for item in inventory()]
         return {"target": args.target, "checkouts": public}
-    checkouts = inventory(app_only=True)
+    # A disposable guest tests this checkout's exact build inputs. Deployment
+    # manifests additionally track parallel work in every other checkout.
+    checkouts = inventory(app_only=True) if emulator_image is None else None
     if args.docker and args.idf:
         raise CommandError("Choose either --docker or --idf.")
     if args.docker:
@@ -333,8 +337,11 @@ def build_app(args):
             "Local ESP-IDF 6.1 Docker image", timeout=15)
     else:
         idf = build_command(args.idf)
+    def selected_inputs():
+        return local_inputs(args.sdkconfig, args.wake_model, allow_overlay=emulator_image is None)
+
     sources = build_inputs()
-    extra = local_inputs(args.sdkconfig, args.wake_model)
+    extra = selected_inputs()
     fingerprint = state(sources, extra)
     parent = FIRMWARE / "build" / "stackchan" / args.target
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -363,9 +370,14 @@ def build_app(args):
             run_idf([*idf, *idf_args, "build"], project)
         merge_runtime = docker_command(docker, staging, "/handoff/b") if args.docker and args.sim_image else None
         images, identity, merged = collect(build, release, args.sim_image, merge_runtime)
-        if (fingerprint != state(build_inputs(), local_inputs(args.sdkconfig, args.wake_model))
-                or checkouts != inventory(app_only=True)):
+        if (fingerprint != state(build_inputs(), selected_inputs())
+                or (checkouts is not None and checkouts != inventory(app_only=True))):
             raise CommandError("Firmware source or worktree state changed during the build. Reconcile and build again.")
+        if emulator_image is not None:
+            # A test trust root must never enter a deployment directory or receipt.
+            with merged.open("rb") as source, emulator_image.open("xb") as target:
+                shutil.copyfileobj(source, target)
+            return {"simulator_image": str(emulator_image)}
         parent.mkdir(parents=True, exist_ok=True)
         destination = Path(tempfile.mkdtemp(prefix=timestamp + "-", dir=parent))
         for artifact in release.iterdir():
@@ -382,13 +394,13 @@ def build_app(args):
             "simulator_image": str(destination / merged.name) if merged else None}
 
 
-def validate_manifest(path):
+def validate_artifacts(path):
     path = input_file(path)
     manifest = read_json(path)
-    if (manifest.get("schema") != 1 or manifest.get("checkout") != str(ROOT)
+    if (not isinstance(manifest, dict) or manifest.get("schema") != 1 or manifest.get("checkout") != str(ROOT)
             or not TARGET_NAME.fullmatch(manifest.get("target", ""))):
         raise CommandError("Use a manifest from a fresh build in this checkout.")
-    if not isinstance(manifest.get("started_ns"), int) or manifest["started_ns"] > time.time_ns():
+    if type(manifest.get("started_ns")) is not int or not 0 < manifest["started_ns"] <= time.time_ns():
         raise CommandError("The manifest build time is invalid.")
     for kind in REQUIRED_IMAGES:
         expected = manifest["images"][kind]
@@ -399,13 +411,24 @@ def validate_manifest(path):
             raise CommandError("A firmware artifact changed after the build.")
     if app_identity(path.parent / "app.bin") != manifest["app_elf_sha256"]:
         raise CommandError("The application identity does not match the manifest.")
-    verify_sources(manifest)
     return manifest, path.parent
 
 
-def verify_sources(manifest):
+def validate_manifest(path):
+    manifest, directory = validate_artifacts(path)
+    verify_sources(manifest)
+    return manifest, directory
+
+
+def source_comparison(manifest):
     sdkconfig = Path(manifest["sdkconfig"]) if manifest["sdkconfig"] else None
     wake_model = Path(manifest["wake_model"]) if manifest["wake_model"] else None
-    if (manifest["source"] != state(build_inputs(), local_inputs(sdkconfig, wake_model))
-            or manifest["inventory"] != inventory(app_only=True)):
+    same = manifest["source"] == state(build_inputs(), local_inputs(sdkconfig, wake_model))
+    current = inventory(app_only=True)
+    return same, current
+
+
+def verify_sources(manifest):
+    same, current = source_comparison(manifest)
+    if not same or manifest["inventory"] != current:
         raise CommandError("Firmware source or worktree state changed. Reconcile and build again before deploying.")

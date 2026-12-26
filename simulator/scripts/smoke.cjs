@@ -92,6 +92,7 @@ module.exports = async function smoke(open, current, screenshots, portal, {outpu
         await require('./activation-smoke.cjs')({
           password:custom.activationPassword, click, wait, status, mark, inPortal, portal, run,
           transcriptionFixture:custom.transcriptionFixture,
+          timers:custom.timers, gateway:custom.gateway, snap,
           automatic:Boolean(custom.wakeClip),
         });
       }

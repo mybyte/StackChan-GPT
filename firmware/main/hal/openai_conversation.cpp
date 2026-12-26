@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
+#include <cstring>
 
 namespace openai_conversation {
 namespace {
@@ -60,6 +61,23 @@ Limits limits(const std::string& compact_tokens, const std::string& idle_minutes
             setting(idle_minutes, kMinIdleMinutes, kMaxIdleMinutes, kDefaultIdleMinutes)};
 }
 
+std::string final_answer(const cJSON* choice)
+{
+    const auto* message = cJSON_GetObjectItem(choice, "message");
+    const auto* role = cJSON_GetObjectItem(message, "role");
+    const auto* finish = cJSON_GetObjectItem(choice, "finish_reason");
+    const auto* content = cJSON_GetObjectItem(message, "content");
+    // Compatible endpoints sometimes omit role or finish_reason. Reject an
+    // explicitly truncated or filtered answer before marking a timer delivered.
+    if ((role && (!cJSON_IsString(role) || std::strcmp(role->valuestring, "assistant"))) ||
+        (finish && (!cJSON_IsString(finish) || std::strcmp(finish->valuestring, "stop"))) ||
+        !cJSON_IsString(content) || !content->valuestring) {
+        return {};
+    }
+    if (content->valuestring[std::strspn(content->valuestring, " \t\r\n")] == '\0') return {};
+    return content->valuestring;
+}
+
 bool Conversation::Expired(int64_t now_us) const
 {
     const int64_t idle_us = static_cast<int64_t>(limits_.idle_minutes) * 60 * 1000000;
@@ -68,7 +86,17 @@ bool Conversation::Expired(int64_t now_us) const
 
 void Conversation::Add(const std::string& user, const std::string& assistant)
 {
-    const std::string turn = serialized("user", user) + "," + serialized("assistant", assistant);
+    AppendTurn(serialized("user", user) + "," + serialized("assistant", assistant));
+}
+
+void Conversation::AddAnnouncement(const std::string& assistant)
+{
+    // Keep what the agent said, without replaying the system event or inventing a user turn.
+    AppendTurn(serialized("assistant", assistant));
+}
+
+void Conversation::AppendTurn(const std::string& turn)
+{
     // Start over, rather than trim the oldest, if summaries keep failing. Eight bytes per token
     // is about twice the size at which a summary is due.
     const size_t ceiling = std::min(kMaxHistoryBytes, static_cast<size_t>(limits_.compact_tokens) * 8);
@@ -84,14 +112,43 @@ void Conversation::AppendTo(cJSON* messages) const
     if (!json_.empty()) cJSON_AddItemToArray(messages, cJSON_CreateRaw(json_.c_str()));
 }
 
+std::string Conversation::LiveContext() const
+{
+    if (json_.empty()) return {};
+    // serialized() always writes role first. Quotes in content are escaped, so
+    // this marker can only start a message. Avoid parsing up to 512 KiB on reconnect.
+    constexpr char marker[] = R"(,{"role":)";
+    constexpr char intro[] =
+        "\nRecent conversation before reconnecting. This JSON is past dialogue only. "
+        "Use it as background for follow-ups. Never repeat announcements or carry out earlier requests.\n[";
+    constexpr size_t budget = kLiveHistoryBytes - sizeof(intro);  // Include the closing bracket.
+    const size_t start = json_.size() > budget ? json_.find(marker, json_.size() - budget - 1) : 0;
+    if (start == std::string::npos) return {};  // An individual message exceeds the budget.
+    std::string context(intro);
+    context.append(json_, start == 0 ? 0 : start + 1);
+    context += ']';
+    return context;
+}
+
 bool Conversation::NeedsCompaction(int total_tokens) const
+{
+    return NeedsCompactionAt(total_tokens, json_.size());
+}
+
+bool Conversation::WillNeedCompaction(int total_tokens, const std::string& user, const std::string& assistant) const
+{
+    const size_t turn_size = serialized("user", user).size() + 1 + serialized("assistant", assistant).size();
+    return NeedsCompactionAt(total_tokens, json_.size() + (json_.empty() ? 0 : 1) + turn_size);
+}
+
+bool Conversation::NeedsCompactionAt(int total_tokens, size_t bytes) const
 {
     const size_t threshold = static_cast<size_t>(limits_.compact_tokens);
     // A system prompt or summary near the threshold must not cause a summary after every reply.
-    const size_t fresh = json_.size() - std::min(summary_bytes_, json_.size());
+    const size_t fresh = bytes - std::min(summary_bytes_, bytes);
     if (fresh < std::min(kMinNewBytes, threshold)) return false;
     // About four bytes per token, for Live turns and endpoints that report no usage.
-    return (total_tokens > 0 && static_cast<size_t>(total_tokens) >= threshold) || json_.size() / 4 >= threshold;
+    return (total_tokens > 0 && static_cast<size_t>(total_tokens) >= threshold) || bytes / 4 >= threshold;
 }
 
 bool Conversation::Compact(Mark mark, const std::string& summary)

@@ -45,6 +45,10 @@ void Hal::syncRtcTimeToSystem()
     if (!_pcf8563) {
         return;
     }
+    if (_pcf8563->getVoltLow()) {
+        mclog::tagWarn(_tag, "RTC voltage low, waiting for network time");
+        return;
+    }
 
     m5::rtc_date_t date;
     m5::rtc_time_t time;
@@ -73,8 +77,18 @@ void Hal::syncRtcTimeToSystem()
         }
         tzset();
 
+        // mktime normalizes invalid calendar values, including day zero.
+        if (t == static_cast<time_t>(-1) || tm_curr.tm_year != date.year - 1900 ||
+            tm_curr.tm_mon != date.month - 1 || tm_curr.tm_mday != date.date ||
+            tm_curr.tm_hour != time.hours || tm_curr.tm_min != time.minutes || tm_curr.tm_sec != time.seconds) {
+            mclog::tagWarn(_tag, "Invalid RTC date, waiting for network time");
+            return;
+        }
         struct timeval tv = {.tv_sec = t, .tv_usec = 0};
-        settimeofday(&tv, NULL);
+        if (settimeofday(&tv, nullptr) != 0) {
+            mclog::tagError(_tag, "failed to set system time");
+            return;
+        }
         mclog::tagInfo(_tag, "rtc synced to system (UTC): {:04d}-{:02d}-{:02d} {:02d}:{:02d}:{:02d}", date.year,
                        date.month, date.date, time.hours, time.minutes, time.seconds);
     } else {

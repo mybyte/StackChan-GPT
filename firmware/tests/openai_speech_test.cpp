@@ -80,6 +80,8 @@ void streaming_playback()
     CHECK(!openai_speech::pump_pcm(frame_samples, read, [](auto&&) { return false; }));
     CHECK(cursor == frame_bytes);  // Cancellation stops the HTTP reader immediately.
     CHECK(!openai_speech::pump_pcm(frame_samples, [](char*, size_t) { return -1; }, push));
+    int last_byte = 1;
+    CHECK(!openai_speech::pump_pcm(frame_samples, [&](char*, size_t) { return last_byte-- ? 1 : 0; }, push));
 }
 }  // namespace
 

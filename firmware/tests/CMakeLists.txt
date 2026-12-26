@@ -4,6 +4,21 @@ project(stackchan_firmware_tests LANGUAGES C CXX)
 
 enable_testing()
 
+find_package(Threads REQUIRED)
+foreach(test_name IN ITEMS openai_capture_test openai_tool_dispatch_test)
+    add_executable(${test_name} ${test_name}.cpp)
+    target_include_directories(${test_name} PRIVATE ../main)
+    target_compile_features(${test_name} PRIVATE cxx_std_17)
+    target_link_libraries(${test_name} PRIVATE Threads::Threads)
+    add_test(NAME ${test_name} COMMAND ${test_name})
+endforeach()
+
+add_executable(reminder_test reminder_test.cpp ../main/apps/common/reminder/reminder.cpp)
+target_include_directories(reminder_test PRIVATE ../main)
+target_compile_features(reminder_test PRIVATE cxx_std_17)
+target_link_libraries(reminder_test PRIVATE Threads::Threads)
+add_test(NAME reminder_test COMMAND reminder_test)
+
 add_executable(head_touch_debounce_test head_touch_debounce_test.cpp)
 target_include_directories(head_touch_debounce_test PRIVATE ../main)
 target_compile_features(head_touch_debounce_test PRIVATE cxx_std_17)
@@ -141,6 +156,8 @@ set(CJSON_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../managed_components/espressif__cjso
 if(NOT EXISTS "${CJSON_DIR}/cJSON.c")
     message(FATAL_ERROR "Set CJSON_DIR to cJSON 1.7.19 source directory, or run idf.py reconfigure first")
 endif()
+target_sources(reminder_test PRIVATE "${CJSON_DIR}/cJSON.c")
+target_include_directories(reminder_test PRIVATE "${CJSON_DIR}")
 add_executable(openai_web_search_test openai_web_search_test.cpp
     ../main/hal/openai_web_search.cpp "${CJSON_DIR}/cJSON.c")
 target_include_directories(openai_web_search_test PRIVATE ../main/hal "${CJSON_DIR}")
@@ -158,6 +175,11 @@ add_executable(openai_conversation_test openai_conversation_test.cpp
 target_include_directories(openai_conversation_test PRIVATE ../main/hal "${CJSON_DIR}")
 target_compile_features(openai_conversation_test PRIVATE cxx_std_17)
 add_test(NAME openai_conversation_test COMMAND openai_conversation_test)
+
+add_executable(openai_identity_test openai_identity_test.cpp ../main/hal/openai_identity.cpp)
+target_include_directories(openai_identity_test PRIVATE ../main/hal)
+target_compile_features(openai_identity_test PRIVATE cxx_std_17)
+add_test(NAME openai_identity_test COMMAND openai_identity_test)
 
 add_executable(openai_speech_test openai_speech_test.cpp
     ../main/hal/openai_speech.cpp "${CJSON_DIR}/cJSON.c")
@@ -186,6 +208,11 @@ if(MBEDTLS_SOURCE_DIR)
     target_include_directories(recap_store_test PRIVATE ../main/hal)
     target_link_libraries(recap_store_test PRIVATE backup_test_support)
     add_test(NAME recap_store_test COMMAND recap_store_test)
+    add_executable(reminder_store_test reminder_store_test.cpp ../main/hal/reminder_store.cpp
+        ../main/apps/common/reminder/reminder.cpp ../main/hal/openai_prompt.cpp)
+    target_include_directories(reminder_store_test PRIVATE ../main/hal)
+    target_link_libraries(reminder_store_test PRIVATE backup_test_support Threads::Threads)
+    add_test(NAME reminder_store_test COMMAND reminder_store_test)
 endif()
 
 add_executable(robot_dance_beat_test

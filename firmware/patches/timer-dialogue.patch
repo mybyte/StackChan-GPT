@@ -1,0 +1,457 @@
+diff --git a/main/application.cc b/main/application.cc
+index e58f811..e91d2da 100644
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -1,6 +1,7 @@
+ #include "application.h"
+ #include <hal/hal.h>
+ #include <hal/openai_protocol.h>
++#include <hal/robot_dance.h>
+ #include <hal/local_wake.h>
+ #include <hal/wake_activation.h>
+ #include "assets.h"
+@@ -118,6 +119,7 @@ void Application::Initialize() {
+ 
+         switch (event) {
+             case NetworkEvent::Scanning:
++                network_connected_ = false;
+                 display->ShowNotification(Lang::Strings::SCANNING_WIFI, 30000);
+                 xEventGroupSetBits(event_group_, MAIN_EVENT_NETWORK_DISCONNECTED);
+                 break;
+@@ -135,6 +137,7 @@ void Application::Initialize() {
+                 break;
+             }
+             case NetworkEvent::Connected: {
++                network_connected_ = true;
+                 std::string msg = Lang::Strings::CONNECTED_TO;
+                 msg += data;
+                 display->ShowNotification(msg.c_str(), 30000);
+@@ -142,6 +145,7 @@ void Application::Initialize() {
+                 break;
+             }
+             case NetworkEvent::Disconnected:
++                network_connected_ = false;
+                 xEventGroupSetBits(event_group_, MAIN_EVENT_NETWORK_DISCONNECTED);
+                 break;
+             case NetworkEvent::WifiConfigModeEnter:
+@@ -289,10 +293,18 @@ void Application::Run() {
+                 // SystemInfo::PrintTaskCpuUsage(pdMS_TO_TICKS(1000));
+             }
+         }
++
++        // Check after scheduled transitions. The clock also wakes us every second in standby.
++        CheckTimers();
++        if (bits & (MAIN_EVENT_CLOCK_TICK | MAIN_EVENT_SCHEDULE | MAIN_EVENT_TOGGLE_CHAT |
++                    MAIN_EVENT_NETWORK_DISCONNECTED | MAIN_EVENT_ACTIVATION_DONE)) {
++            tools::service_reminder_backup();
++        }
+     }
+ }
+ 
+ void Application::HandleNetworkConnectedEvent() {
++    tools::retry_reminders_on_reconnect();
+     ESP_LOGI(TAG, "Network connected");
+     auto state = GetDeviceState();
+ 
+@@ -328,7 +340,10 @@ void Application::HandleNetworkDisconnectedEvent() {
+     if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
+         state == kDeviceStateSpeaking) {
+         ESP_LOGI(TAG, "Closing audio channel due to network disconnection");
+-        protocol_->CloseAudioChannel();
++        if (protocol_) protocol_->CloseAudioChannel();
++        pending_listening_start_ = false;
++        play_popup_on_listening_ = false;
++        SetDeviceState(kDeviceStateIdle);
+     }
+ 
+     // Update the status bar immediately to show the network state
+@@ -363,7 +378,7 @@ void Application::HandleActivationDoneEvent() {
+     if (!has_error) {
+         Schedule([this]() {
+             // Start in local standby. Wait for a wake phrase or a tap before listening.
+-            audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);
++            if (GetDeviceState() == kDeviceStateIdle) audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);
+         });
+     }
+ }
+@@ -570,6 +585,8 @@ void Application::InitializeProtocol() {
+     });
+ 
+     protocol_->OnAudioChannelClosed([this, &board]() {
++        ++response_generation_;
++        audio_service_.ResetDecoder();
+         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+         Schedule([this]() {
+             if (GetDeviceState() == kDeviceStateConnecting ||
+@@ -635,7 +652,12 @@ void Application::InitializeProtocol() {
+             } else if (strcmp(state->valuestring, "stop") == 0) {
+                 ScheduleResponseUpdate([this]() {
+                     if (GetDeviceState() == kDeviceStateSpeaking) {
+-                        if (listening_mode_ == kListeningModeManualStop) {
++                        // Standby must stay private if nothing was announced.
++                        if (timer_delivery_.active() && timer_started_idle_ &&
++                            static_cast<OpenaiProtocol*>(protocol_.get())->TimerResult() != tools::DeliveryResult::Delivered) {
++                            protocol_->CloseAudioChannel();
++                            SetDeviceState(kDeviceStateIdle);
++                        } else if (listening_mode_ == kListeningModeManualStop) {
+                             SetDeviceState(kDeviceStateIdle);
+                         } else {
+                             SetDeviceState(kDeviceStateListening);
+@@ -728,7 +750,9 @@ void Application::InitializeProtocol() {
+         }
+     });
+ 
+-    protocol_->Start();
++    if (!protocol_->Start()) {
++        ESP_LOGE(TAG, "AI protocol startup failed, waiting for a manual retry");
++    }
+ }
+ 
+ void Application::Alert(const char* status, const char* message, const char* emotion,
+@@ -760,6 +784,7 @@ void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT
+ void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING); }
+ 
+ void Application::HandleToggleChatEvent() {
++    if (robot_dance::is_active()) robot_dance::stop();
+     auto state = GetDeviceState();
+ 
+     if (state == kDeviceStateNotifying) {
+@@ -795,7 +820,8 @@ void Application::HandleToggleChatEvent() {
+         }
+         SetListeningMode(mode);
+     } else if (state == kDeviceStateSpeaking) {
+-        AbortSpeaking(kAbortReasonNone);
++        AbortSpeaking(kAbortReasonUserInterrupt);
++        SetListeningMode(kListeningModeAutoStop);
+     } else if (state == kDeviceStateListening) {
+         protocol_->CloseAudioChannel();
+     }
+@@ -1204,14 +1230,68 @@ void Application::Schedule(std::function<void()>&& callback) {
+ 
+ void Application::AbortSpeaking(AbortReason reason) {
+     ESP_LOGI(TAG, "Abort speaking");
++    // A face tap can arrive before a timer has even reached TTS. Cancel the
++    // queued turn too, and don't wait for a stop event that may never come.
++    if (timer_delivery_.active()) {
++        StopCurrentResponse(kAbortReasonUserInterrupt);
++        timer_delivery_.finish(tools::DeliveryResult::Dismissed);
++        SetListeningMode(kListeningModeAutoStop);
++        return;
++    }
++    StopCurrentResponse(reason);
++}
++
++void Application::StopCurrentResponse(AbortReason reason) {
+     aborted_ = true;
+     if (protocol_) {
+         protocol_->SendAbortSpeaking(reason);
+     }
++    if (reason != kAbortReasonUserInterrupt) return;
++    ++response_generation_;
++    pending_listening_start_ = false;
++    play_popup_on_listening_ = false;
++    audio_service_.ResetDecoder();
++    while (audio_service_.PopPacketFromSendQueue()) {}
++}
++
++void Application::CheckTimers() {
++    const auto state = GetDeviceState();
++    if (state != kDeviceStateIdle && state != kDeviceStateListening &&
++        state != kDeviceStateSpeaking && state != kDeviceStateNotifying) return;
++    auto* openai = static_cast<OpenaiProtocol*>(protocol_.get());
++    // Let an announcement finish. Further expiries stay in the scheduler, where
++    // they can still be cancelled and short repeat intervals cannot pile up.
++    if (timer_delivery_.active()) {
++        if (state == kDeviceStateSpeaking || !audio_service_.IsPlaybackIdle()) return;
++        timer_delivery_.finish(openai ? openai->TimerResult() : tools::DeliveryResult::Failed);
++    }
++    if (!network_connected_ || !openai || !openai->CanProcessTurns()) return;
++    auto timers = timer_delivery_.take_due();
++    if (timers.empty()) return;
++
++    timer_started_idle_ = state == kDeviceStateIdle || state == kDeviceStateNotifying;
++    if (state == kDeviceStateNotifying) StopNotification();
++    // Interrupt the ordinary response without dismissing the newly claimed batch.
++    StopCurrentResponse(kAbortReasonUserInterrupt);
++    Board::GetInstance().GetDisplay()->ClearChatMessages();
++    // Speaking keeps the microphone off during generation. The normal TTS stop
++    // will open the follow-up listening window, including from standby.
++    if (!openai->IsAudioChannelOpened() && !openai->OpenAudioChannel()) {
++        timer_delivery_.finish(tools::DeliveryResult::Failed);
++        SetDeviceState(kDeviceStateIdle);
++        return;
++    }
++    listening_mode_ = kListeningModeAutoStop;
++    if (!SetDeviceState(kDeviceStateSpeaking)) {
++        timer_delivery_.finish(tools::DeliveryResult::Failed);
++        return;
++    }
++    openai->QueueTimerTurn(std::move(timers));
+ }
+ 
+ void Application::ToggleListening() {
+     Schedule([this]() {
++        if (robot_dance::is_active()) robot_dance::stop();
+         const auto state = GetDeviceState();
+         if (!protocol_ || (state != kDeviceStateIdle && state != kDeviceStateListening &&
+                            state != kDeviceStateSpeaking)) {
+@@ -1219,13 +1299,9 @@ void Application::ToggleListening() {
+         }
+ 
+         AbortSpeaking(kAbortReasonUserInterrupt);
+-        ++response_generation_;
+-        audio_service_.ResetDecoder();
+-        while (audio_service_.PopPacketFromSendQueue()) {}
+ 
+         // The device stays in Listening while it processes a captured utterance.
+         if (state == kDeviceStateListening) {
+-            play_popup_on_listening_ = false;
+             // Closing the channel discards the partial utterance and any pending reply.
+             protocol_->CloseAudioChannel();
+             SetDeviceState(kDeviceStateIdle);
+diff --git a/main/application.h b/main/application.h
+index 2f5efb5..b04c962 100644
+--- a/main/application.h
++++ b/main/application.h
+@@ -21,6 +21,7 @@
+ #include "device_state.h"
+ #include "device_state_machine.h"
+ #include "notify/notify_player.h"
++#include <apps/common/reminder/reminder.h>
+ 
+ namespace wake_activation { struct Request; }
+ 
+@@ -160,12 +161,17 @@ private:
+     bool assets_version_checked_ = false;
+     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
+     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
++    tools::ReminderDelivery timer_delivery_;
++    bool timer_started_idle_ = false;
++    std::atomic<bool> network_connected_{false};
+     int clock_ticks_ = 0;
+     TaskHandle_t activation_task_handle_ = nullptr;
+ 
+ 
+     // Event handlers
+     void HandleStateChangedEvent();
++    void CheckTimers();
++    void StopCurrentResponse(AbortReason reason);
+     void HandleToggleChatEvent();
+     void HandleStartListeningEvent();
+     void HandleStopListeningEvent();
+diff --git a/main/audio/audio_codec.cc b/main/audio/audio_codec.cc
+index bc5aaf0..7413359 100644
+--- a/main/audio/audio_codec.cc
++++ b/main/audio/audio_codec.cc
+@@ -14,8 +14,8 @@ AudioCodec::AudioCodec() {
+ AudioCodec::~AudioCodec() {
+ }
+ 
+-void AudioCodec::OutputData(std::vector<int16_t>& data) {
+-    Write(data.data(), data.size());
++bool AudioCodec::OutputData(std::vector<int16_t>& data) {
++    return !data.empty() && Write(data.data(), data.size()) == static_cast<int>(data.size());
+ }
+ 
+ bool AudioCodec::InputData(std::vector<int16_t>& data) {
+diff --git a/main/audio/audio_codec.h b/main/audio/audio_codec.h
+index cdca676..8d5ccd9 100644
+--- a/main/audio/audio_codec.h
++++ b/main/audio/audio_codec.h
+@@ -34,7 +34,7 @@ public:
+     virtual void EnableInput(bool enable);
+     virtual void EnableOutput(bool enable);
+ 
+-    virtual void OutputData(std::vector<int16_t>& data);
++    virtual bool OutputData(std::vector<int16_t>& data);
+     virtual bool InputData(std::vector<int16_t>& data);
+     virtual void Start();
+ 
+diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
+index 9491525..d7c2753 100644
+--- a/main/audio/audio_service.cc
++++ b/main/audio/audio_service.cc
+@@ -203,6 +203,7 @@ void AudioService::Stop() {
+     {
+         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+         ++playback_generation_;
++        pcm_playback_result_ = PcmPlaybackResult::Empty;
+         audio_encode_queue_.clear();
+         audio_decode_queue_.clear();
+         audio_playback_queue_.clear();
+@@ -398,6 +399,7 @@ void AudioService::AudioOutputTask() {
+         } else {
+             playback_queued_samples_ = 0;
+         }
++        const uint32_t generation = playback_generation_;
+         output_in_flight_ = true;
+         audio_queue_cv_.notify_all();
+         lock.unlock();
+@@ -422,7 +424,7 @@ void AudioService::AudioOutputTask() {
+             hal_openai::notify_voice_playback_frame();
+         }
+ 
+-        codec_->OutputData(task.pcm);
++        const bool written = codec_->OutputData(task.pcm);
+ 
+         /* Update the last output time */
+         last_output_time_ = std::chrono::steady_clock::now();
+@@ -430,6 +432,12 @@ void AudioService::AudioOutputTask() {
+ 
+         bool notify_drained = false;
+         lock.lock();
++        // A reset can race a blocking write. Ignore late completions and keep
++        // any short write sticky even if subsequent PCM frames succeed.
++        if (generation == playback_generation_ && task.type == kAudioTaskTypePcmToPlaybackQueue &&
++            pcm_playback_result_ != PcmPlaybackResult::Failed) {
++            pcm_playback_result_ = written ? PcmPlaybackResult::Written : PcmPlaybackResult::Failed;
++        }
+ #if CONFIG_USE_SERVER_AEC
+         /* Record the timestamp for server AEC */
+         if (task.timestamp > 0) {
+@@ -773,7 +781,7 @@ bool AudioService::PushPcmToPlaybackQueue(std::vector<int16_t>&& pcm, int sample
+     }
+ 
+     AudioTask task;
+-    task.type = kAudioTaskTypeDecodeToPlaybackQueue;
++    task.type = kAudioTaskTypePcmToPlaybackQueue;
+     task.streaming_speech = streaming_speech;
+     task.pcm = std::move(pcm);
+ 
+@@ -792,12 +800,13 @@ bool AudioService::PushPcmToPlaybackQueue(std::vector<int16_t>&& pcm, int sample
+     if ((cancelled && cancelled->load()) || service_stopped_.load() || generation != playback_generation_) {
+         return false;
+     }
+-    playback_drained_notified_ = false;
+-    playback_stream_complete_ = false;
+     const size_t n_samples = task.pcm.size();
+-    if (audio_playback_queue_.push_back(std::move(task))) {
+-        playback_queued_samples_ += n_samples;
++    if (!audio_playback_queue_.push_back(std::move(task))) {
++        return false;
+     }
++    playback_queued_samples_ += n_samples;
++    playback_drained_notified_ = false;
++    playback_stream_complete_ = false;
+     audio_queue_cv_.notify_all();
+     return true;
+ }
+@@ -980,11 +989,18 @@ bool AudioService::IsPlaybackIdle() {
+     return IsPlaybackDrainedLocked();
+ }
+ 
++bool AudioService::PlaybackSucceeded() {
++    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
++    return !service_stopped_.load() && IsPlaybackDrainedLocked() &&
++           pcm_playback_result_ == PcmPlaybackResult::Written;
++}
++
+ void AudioService::ResetDecoder() {
+     bool notify_drained = false;
+     {
+         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+         ++playback_generation_;
++        pcm_playback_result_ = PcmPlaybackResult::Empty;
+         std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
+         if (opus_decoder_ != nullptr) {
+             esp_opus_dec_reset(opus_decoder_);
+diff --git a/main/audio/audio_service.h b/main/audio/audio_service.h
+index 7c7fb7f..3cae432 100644
+--- a/main/audio/audio_service.h
++++ b/main/audio/audio_service.h
+@@ -93,6 +93,7 @@ enum AudioTaskType {
+     kAudioTaskTypeEncodeToSendQueue,
+     kAudioTaskTypeEncodeToTestingQueue,
+     kAudioTaskTypeDecodeToPlaybackQueue,
++    kAudioTaskTypePcmToPlaybackQueue,
+ };
+ 
+ struct AudioTask {
+@@ -127,6 +128,8 @@ public:
+     bool IsVoiceDetected() const { return voice_detected_; }
+     bool IsIdle();
+     bool IsPlaybackIdle();
++    // True after all direct PCM since ResetDecoder() drained with full speaker writes.
++    bool PlaybackSucceeded();
+     bool IsPlayingAudio() const { return output_in_flight_.load(); }
+     bool IsWakeWordRunning() const {
+         return xEventGroupGetBits(event_group_) & AS_EVENT_WAKE_WORD_RUNNING;
+@@ -204,6 +207,8 @@ private:
+     bool playback_drained_notified_ = true;
+     bool playback_stream_complete_ = false;
+     uint32_t playback_generation_ = 0;
++    enum class PcmPlaybackResult { Empty, Written, Failed };
++    PcmPlaybackResult pcm_playback_result_ = PcmPlaybackResult::Empty;
+     // For server AEC
+     FixedQueue<uint32_t, MAX_TIMESTAMPS_IN_QUEUE> timestamp_queue_;
+ 
+diff --git a/main/mcp_server.cc b/main/mcp_server.cc
+index 171f24b..9a355d5 100644
+--- a/main/mcp_server.cc
++++ b/main/mcp_server.cc
+@@ -379,7 +379,8 @@ void McpServer::ParseCapabilities(const cJSON* capabilities) {
+     }
+ }
+ 
+-void McpServer::ParseMessage(const cJSON* json, ResponseSender response_sender) {
++void McpServer::ParseMessage(const cJSON* json, ResponseSender response_sender,
++                             std::function<bool()> begin_call) {
+     // Check JSONRPC version
+     auto version = cJSON_GetObjectItem(json, "jsonrpc");
+     if (version == nullptr || !cJSON_IsString(version) ||
+@@ -461,7 +462,7 @@ void McpServer::ParseMessage(const cJSON* json, ResponseSender response_sender)
+             return;
+         }
+         DoToolCall(id_int, std::string(tool_name->valuestring), tool_arguments,
+-                   std::move(response_sender));
++                   std::move(response_sender), std::move(begin_call));
+     } else {
+         ESP_LOGE(TAG, "Method not implemented: %s", method_str.c_str());
+         ReplyError(id_int, -32601, "Method not implemented: " + method_str, response_sender);
+@@ -562,7 +563,7 @@ void McpServer::GetToolsList(int id, const std::string& cursor, bool list_user_o
+ }
+ 
+ void McpServer::DoToolCall(int id, const std::string& tool_name, const cJSON* tool_arguments,
+-                           ResponseSender response_sender) {
++                           ResponseSender response_sender, std::function<bool()> begin_call) {
+     auto tool_iter = std::find_if(tools_.begin(), tools_.end(), [&tool_name](const auto& tool) {
+         return tool->name() == tool_name;
+     });
+@@ -614,7 +615,13 @@ void McpServer::DoToolCall(int id, const std::string& tool_name, const cJSON* to
+     // Use main thread to call the tool
+     auto& app = Application::GetInstance();
+     app.Schedule([this, id, tool, arguments = std::move(arguments),
+-                  response_sender = std::move(response_sender)]() {
++                  response_sender = std::move(response_sender), begin_call = std::move(begin_call)]() {
++        // A queued action can outlive the requesting turn. Check on the main
++        // loop immediately before the tool performs any device-side effects.
++        if (begin_call && !begin_call()) {
++            ReplyError(id, "Tool call cancelled or expired before execution", response_sender);
++            return;
++        }
+         auto result = tool->Call(arguments);
+         if (!result) {
+             ESP_LOGE(TAG, "tools/call: %s", result.error().c_str());
+diff --git a/main/mcp_server.h b/main/mcp_server.h
+index eca6a60..17462ca 100644
+--- a/main/mcp_server.h
++++ b/main/mcp_server.h
+@@ -435,7 +435,8 @@ public:
+                  const PropertyList& properties, ToolCallback callback);
+     void AddUserOnlyTool(const std::string& name, const std::string& description,
+                          const PropertyList& properties, ToolCallback callback);
+-    void ParseMessage(const cJSON* json, ResponseSender response_sender = nullptr);
++    void ParseMessage(const cJSON* json, ResponseSender response_sender = nullptr,
++                      std::function<bool()> begin_call = {});
+     void ParseMessage(const std::string& message, ResponseSender response_sender = nullptr);
+ 
+ private:
+@@ -453,7 +454,7 @@ private:
+     void GetToolsList(int id, const std::string& cursor, bool list_user_only_tools,
+                       const ResponseSender& response_sender);
+     void DoToolCall(int id, const std::string& tool_name, const cJSON* tool_arguments,
+-                    ResponseSender response_sender);
++                    ResponseSender response_sender, std::function<bool()> begin_call);
+ 
+     std::vector<std::unique_ptr<McpTool>> tools_;
+ };

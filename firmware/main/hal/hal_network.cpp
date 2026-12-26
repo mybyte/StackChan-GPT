@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hal.h"
+#include "reminder_clock.h"
 #include <stackchan/stackchan.h>
 #include <mooncake.h>
 #include <mooncake_log.h>
@@ -21,6 +22,7 @@ static std::string _tag = "Network";
 
 static void time_sync_notification_cb(struct timeval*)
 {
+    reminder_clock::network_time_synced.store(true);
     mclog::tagInfo(_tag, "SNTP time synchronized");
     GetHAL().syncSystemTimeToRtc();
 }

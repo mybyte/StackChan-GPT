@@ -17,9 +17,11 @@
 #include "prompt_store.h"
 #include "recap_store.h"
 #include <openai_config.h>
+#include <board.h>
 #include <settings.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_random.h>
 #include <esp_timer.h>
 #include <nvs.h>
 #include <ssid_manager.h>
@@ -329,6 +331,26 @@ bool has_api_key()
 {
     auto cfg = get_config();
     return !cfg.apiKey.empty() && cfg.apiKey != "your_openai_api_key";
+}
+
+openai_identity::Conversations& conversations()
+{
+    static openai_identity::Conversations open([] {
+        std::array<uint8_t, 16> random{};
+        esp_fill_random(random.data(), random.size());
+        return openai_identity::uuid_v4(random);
+    });
+    return open;
+}
+
+openai_identity::Headers identity_headers()
+{
+    return identity_headers(conversations().Current(esp_timer_get_time()));
+}
+
+openai_identity::Headers identity_headers(const openai_identity::Ids& ids)
+{
+    return openai_identity::headers(Board::GetInstance().GetUuid(), ids);
 }
 
 std::string mask_api_key(std::string_view key)

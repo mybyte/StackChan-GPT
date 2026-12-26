@@ -29,6 +29,7 @@
 #include "stackchan_camera.h"
 #include "hal_bridge.h"
 #include <hal/hal.h>
+#include <apps/common/reminder/reminder.h>
 
 #define TAG "M5Stack-StackChan-Board"
 
@@ -499,7 +500,12 @@ private:
             GetDisplay()->SetPowerSaveMode(false);
             GetBacklight()->RestoreBrightness();
         });
-        power_save_timer_->OnShutdownRequest([this]() { pmic_->PowerOff(); });
+        power_save_timer_->OnShutdownRequest([this]() {
+            // Screen dimming is fine. A powered-off robot cannot speak a timer.
+            if (!tools::has_pending_reminders() && Application::GetInstance().CanEnterSleepMode()) {
+                pmic_->PowerOff();
+            }
+        });
         RefreshPowerState();
     }
 

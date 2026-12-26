@@ -7,6 +7,9 @@
 
 #include <protocol.h>
 #include <web_socket.h>
+#include <apps/common/reminder/reminder.h>
+#include "openai_capture.h"
+#include "openai_tool_dispatch.h"
 #include "openai_conversation.h"
 #include "wake_activation.h"
 #include <freertos/FreeRTOS.h>
@@ -14,7 +17,6 @@
 #include <freertos/task.h>
 #include <atomic>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -40,6 +42,9 @@ public:
     void SendStopListening() override;
     void SendAbortSpeaking(AbortReason reason) override;
     void SendMcpMessage(const std::string& message) override;
+    bool CanProcessTurns() const { return worker_task_ && !worker_stopping_.load(); }
+    void QueueTimerTurn(std::vector<tools::ReminderInfo_t> timers);
+    tools::DeliveryResult TimerResult() const { return timer_result_.load(); }
     bool ConfirmWakeWord(std::string phrase, std::vector<int16_t> pcm,
                          std::function<bool()> is_current, std::function<void(bool, uint32_t)> on_result);
     void QueueWakeTest(uint32_t id, std::string phrase, std::function<bool()> is_current, wake_activation::Request req);
@@ -60,7 +65,7 @@ private:
         wake_activation::Test test = wake_activation::Test::None;
     };
 
-    static constexpr EventBits_t kEventProcessUtterance = (1 << 0);
+    static constexpr EventBits_t kEventProcessTurn      = (1 << 0);
     static constexpr EventBits_t kEventStopWorker       = (1 << 1);
     static constexpr EventBits_t kEventLiveStarted      = (1 << 2);
     static constexpr EventBits_t kEventCloseLiveWs      = (1 << 4);
@@ -79,15 +84,13 @@ private:
     std::atomic<ListeningMode> listening_mode_{kListeningModeAutoStop};
 
     mutable std::mutex audio_mutex_;
-    std::deque<std::vector<int16_t>> preroll_frames_;
-    std::vector<int16_t> utterance_pcm_;
+    openai_capture::Utterance capture_;
+    std::weak_ptr<openai_tool::Dispatch> pending_tool_;
     std::vector<int16_t> ready_pcm_;
+    std::vector<tools::ReminderInfo_t> ready_timers_;
+    std::atomic<tools::DeliveryResult> timer_result_{tools::DeliveryResult::Failed};
     std::optional<WakeCandidate> wake_candidate_;
     int64_t next_wake_request_us_ = 0;
-    bool speech_detected_ = false;
-    int speech_ms_        = 0;
-    int silence_ms_       = 0;
-    int listen_wait_ms_   = 0;
 
     // Only the worker task touches these. Summaries run on their own tasks, which see only the job.
     openai_conversation::Conversation conversation_;
@@ -101,10 +104,12 @@ private:
     std::unique_ptr<WebSocket> live_ws_;
     std::string live_ws_base_;
     std::string live_instructions_;  // Stable prompt for session reuse and fresh Realtime overrides.
+    std::string live_context_;       // Fixed at connection time, while the server keeps newer turns.
     std::atomic<bool> live_session_ready_{false};
     std::atomic<bool> live_is_realtime_api_{false};
     std::atomic<bool> live_turn_active_{false};
     std::atomic<bool> live_speaking_{false};
+    std::atomic<bool> live_playback_failed_{false};
     std::atomic<bool> live_output_started_{false};
     std::atomic<bool> live_delegation_active_{false};
     std::atomic<int64_t> last_live_audio_rx_us_{0};
@@ -112,36 +117,42 @@ private:
     std::vector<int16_t> live_pcm_accum_;
     std::vector<int16_t> live_pre_onset_pcm_;
 
+    bool EnsureWorker();
     void WorkerLoop();
     void ProcessWakeCandidate();
     void StartCapture(ListeningMode mode, bool resume_turn);
-    void ProcessUtterance(std::vector<int16_t>&& pcm);
+    void ProcessTurn(std::vector<int16_t>&& pcm, const std::vector<tools::ReminderInfo_t>& timers);
+    bool RecognizeSpeech(std::vector<int16_t>& pcm, std::string& transcript);
+    void ResumeListening();
     void EmitJsonString(const std::string& json_str);
     void EmitTtsState(const char* state, const char* text = nullptr);
     void EmitSttText(const std::string& text);
     void EmitEmotion(const std::string& emotion);
 
-    bool IsLiveModelConfigured() const;
     bool EnsureLiveWebSocketConnected(std::string& out_error);
     void CloseLiveWebSocket();
     void HandleLiveServerEvent(const char* data, size_t len);
     bool StreamUtteranceOverLiveWs(const std::vector<int16_t>& pcm, std::string& out_error);
     std::string ExecuteLocalMcpTool(const std::string& mcp_tool_name, const std::string& args_str);
+    void CancelPendingToolLocked();
     cJSON* BuildMcpToolsForOpenai(bool flat_realtime_format);
 
     bool TranscribeWav(const std::vector<int16_t>& pcm, std::string& out_text, std::string& out_error,
                        const WakeCandidate* wake_candidate = nullptr);
-    bool RunChatCompletionWithTools(const OpenaiConfig_t& cfg, const std::string& user_text,
-                                    std::string& out_reply, std::string& out_emotion, std::string& out_error);
+    struct ChatReply;
+    bool RunChatCompletion(const OpenaiConfig_t& cfg, const std::string& user_text,
+                           const std::vector<tools::ReminderInfo_t>& timers, ChatReply& reply, std::string& out_error);
     std::shared_ptr<SummaryJob> StartSummary(const OpenaiConfig_t& cfg, cJSON* messages, cJSON* tools, cJSON* ask);
     void StartCompaction(const OpenaiConfig_t& cfg, cJSON* messages, cJSON* tools);
     void AppendHistory(cJSON* messages) const;
     void EndConversationIfIdle();
+    void TouchConversation();
     void StartRecap(const OpenaiConfig_t& cfg);
     void SaveRecap();
     void LoadRecaps();
     void CompactHistory(const OpenaiConfig_t& cfg);
-    void ApplyCompaction();
+    // A finished summary replaces the history. ending keeps the conversation's ID.
+    void ApplyCompaction(bool ending = false);
     void CancelCompaction();
     bool StreamTtsAudio(const OpenaiConfig_t& cfg, const std::string& text, std::string& out_error);
     std::string ExplainCameraPhotoWithOpenai(const std::string& question);

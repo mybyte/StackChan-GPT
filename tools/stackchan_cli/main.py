@@ -13,6 +13,11 @@ import tempfile
 
 import device
 import firmware
+import profiling
+import scenarios
+import speech
+import test_runner
+import verification
 import wake
 from common import CommandError, ROOT, excluded, executable, input_file, read_json, run
 
@@ -76,6 +81,14 @@ def simulator_smoke(args):
         raise CommandError("Use --activation-tls-fixture with --activation.")
     if args.activation_wake_clip and not args.activation_tls_fixture:
         raise CommandError("Use --activation-wake-clip with both activation and loopback TLS fixtures.")
+    if args.timers and (not args.activation_tls_fixture or args.activation_wake_clip):
+        raise CommandError("Use --timers with --activation and --activation-tls-fixture, without a wake clip.")
+    if args.gateway and (not args.activation_tls_fixture or args.activation_wake_clip or args.timers):
+        raise CommandError("Use --gateway with --activation and --activation-tls-fixture, without timers or a wake clip.")
+    if bool(args.gateway_url) != bool(args.gateway_key_file) or (args.gateway_url and not args.gateway):
+        raise CommandError("Test a real gateway with --gateway, --gateway-url and --gateway-key-file together.")
+    if args.gateway_url and not args.gateway_url.startswith("https://"):
+        raise CommandError("The gateway URL must use HTTPS.")
     output = args.output.resolve()
     if excluded(output):
         raise CommandError("Use a non-private directory for simulator results.")
@@ -106,7 +119,18 @@ def simulator_smoke(args):
                 command.extend(("--smoke-activation-tls", str(tls)))
             if args.activation_wake_clip:
                 command.extend(("--smoke-activation-wake-clip", str(input_file(args.activation_wake_clip))))
-            run(command, "Simulator smoke test", cwd=project, timeout=360)
+            if args.timers:
+                command.append("--smoke-timers")
+            if args.gateway:
+                command.append("--smoke-gateway")
+            if args.gateway_url:
+                # One token each: Electron on Windows refuses to start with arguments after a bare URL.
+                command.extend((f"--smoke-gateway-url={args.gateway_url}",
+                                f"--smoke-gateway-key-file={input_file(args.gateway_key_file)}"))
+            # The gateway test waits out a quiet minute of guest time, among many dialogues.
+            # A real model's replies are long to speak, so a live gateway gets twice as long.
+            limit = 3600 if args.gateway_url else 1800 if args.gateway else 360
+            run(command, "Simulator smoke test", cwd=project, timeout=limit)
     except CommandError:
         if (results / "result.json").is_file():
             return {**read_json(results / "result.json"), "output": str(results)}
@@ -153,19 +177,7 @@ def argparse_cli():
     deploy.set_defaults(handler=device.deploy)
     wake_command = commands.add_parser("wake", help="Evaluate a wake word locally")
     wake_modes = wake_command.add_subparsers(required=True)
-    evaluate = wake_modes.add_parser("eval", help="Replay a held-out corpus through the firmware detector")
-    evaluate.add_argument("--model", type=Path, required=True)
-    evaluate.add_argument("--corpus", type=Path, required=True)
-    evaluate.add_argument("--baseline", type=Path, help="Previous model to evaluate on identical clips")
-    evaluate.add_argument("--noise-profile", type=Path, help="Recorded noise as mono 16 kHz PCM16 WAV")
-    evaluate.add_argument("--noise-snr-db", type=float, help="Mix at an explicit SNR. Default uses the recorded level.")
-    evaluate.add_argument("--runner", type=Path, help="An existing host wake replay executable")
-    evaluate.add_argument("--parity", action="store_true", help="Compare firmware decisions with the trainer reference")
-    evaluate.add_argument("--gate-db", type=int, choices=range(-6, 25), default=0,
-                          help="Apply a wake speech gate offset in dB")
-    evaluate.add_argument("--sensitivity", type=int, default=50, help="Local wake sensitivity from 0 to 100")
-    evaluate.add_argument("--continuous", action="store_true", help="Count candidates throughout each clip")
-    evaluate.set_defaults(handler=wake.evaluate)
+    wake.register_commands(wake_modes)
     sim = commands.add_parser("sim", help="Test the project simulator")
     sim_modes = sim.add_subparsers(required=True)
     smoke = sim_modes.add_parser("smoke", help="Boot the simulator in a disposable profile and verify the display")
@@ -180,7 +192,18 @@ def argparse_cli():
                        help="Loopback test directory with server.crt and server.key trusted by the emulator image")
     smoke.add_argument("--activation-wake-clip", type=Path,
                        help="PCM WAV for the emulator's fake microphone in an automatic wake test")
+    smoke.add_argument("--timers", action="store_true", help="Exercise timer dialogue and SD recovery on loopback")
+    smoke.add_argument("--gateway", action="store_true",
+                       help="Drive every AI endpoint against a fake gateway and check request identity")
+    smoke.add_argument("--gateway-url", help="With --gateway, relay to this real HTTPS gateway instead")
+    smoke.add_argument("--gateway-key-file", type=Path, help="File holding the real gateway's API key")
     smoke.set_defaults(handler=simulator_smoke)
+    scenarios.register_commands(sim_modes, simulator_smoke)
+    device.register_commands(modes)
+    test_runner.register_commands(commands)
+    verification.register_commands(commands)
+    profiling.register_commands(commands)
+    speech.register_commands(commands)
     return parser
 
 

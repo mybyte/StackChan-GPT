@@ -18,6 +18,7 @@ let chip, pump, media, id, timer
 let network, wifi
 let failed = false
 let sdMounted = false
+let dialogue = ''
 let sdAvatar = false, startingSdAvatar = false, serialTail = ''
 const attached = new Set()
 const waiting = new Set()
@@ -56,7 +57,8 @@ async function attach(name, [moduleName, pins]) {
     }
     if (name === 'body' && data.values) {
       const { yaw, pitch, leds, power } = data.values
-      postMessage({ type: 'body', yaw, pitch, leds, power, sdMounted, sdAvatar })
+      postMessage({ type: 'body', yaw, pitch, leds, power, sdMounted, sdAvatar,
+        dialogue, guestMs: Math.floor(Number(chip.emulated_us()) / 1000) })
     }
   }
   worker.postMessage({ type: 'start', module, config: { pins }, port: port2 }, [module, port2])
@@ -94,6 +96,10 @@ function run() {
   network?.resume()
   pump.start(
     text => {
+      // Expose only the known dialogue states, never the guest's serial output.
+      for (const match of text.matchAll(/State: \w+ -> (idle|connecting|listening|speaking|notifying)\b/g)) {
+        dialogue = match[1]
+      }
       if (!sdMounted && text.includes('SD card mounted')) sdMounted = true
       if (!sdAvatar) {
         const serial = serialTail + text

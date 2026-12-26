@@ -14,9 +14,15 @@ Build fresh from that combined state and deploy only the image from that build. 
 
 ## Project skills
 
-Use the matching skill and its StackChan CLI command for repeatable project work.
+Use the matching skill and its StackChan CLI command for repeatable project work. From the project root run `.\stackchan.cmd` in PowerShell or `sh ./stackchan` in a POSIX shell. Check the command's `--help` for current options.
+
+Do not import CLI internals from inline scripts. When a recurring operation is missing, extend the shared CLI with a tested command and update the corresponding skill. Reserve ad-hoc scripts for genuinely exploratory analysis. During a read-only investigation, report a missing command without changing the project.
 
 - [Build StackChan firmware](.agents/skills/stackchan-build/SKILL.md)
 - [Inspect or deploy to StackChan](.agents/skills/stackchan-device/SKILL.md)
 - [Evaluate a wake model](.agents/skills/stackchan-wake-eval/SKILL.md)
 - [Smoke-test the simulator](.agents/skills/stackchan-sim-smoke/SKILL.md)
+- [Run regression suites](.agents/skills/stackchan-test/SKILL.md)
+- [Diagnose boot, wake and dialogue behavior](.agents/skills/stackchan-diagnose/SKILL.md)
+- [Profile resources and speech delivery](.agents/skills/stackchan-profile/SKILL.md)
+- [Verify the nested dependency patches](.agents/skills/stackchan-dependencies/SKILL.md)

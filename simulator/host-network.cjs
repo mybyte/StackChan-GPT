@@ -77,7 +77,7 @@ function answerTime(query, now = Date.now()) {
   return reply;
 }
 
-function serveGuest(port, {local = false, lookup, isolated = false, testPorts = []} = {}) {
+function serveGuest(port, {local = false, lookup, isolated = false, testPorts = [], now = Date.now} = {}) {
   const streams = new Map(), datagrams = new Map();
   let active = true, resolving = 0;
   const send = msg => { if (active) port.postMessage(msg); };
@@ -139,7 +139,7 @@ function serveGuest(port, {local = false, lookup, isolated = false, testPorts = 
       finally { resolving--; }
       return;
     }
-    if (number === 123) return reply(answerTime(bytes));
+    if (number === 123) return reply(answerTime(bytes, now()));
     if (isolated || !allowed(address,local)) return;
     const key = guest + '/' + address + '/' + number;
     let entry = datagrams.get(key);
